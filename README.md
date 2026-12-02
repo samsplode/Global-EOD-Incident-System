@@ -333,6 +333,20 @@ manually from GitHub Actions. Native runners upload artifacts for Windows,
 Linux, macOS, and Android; tag builds create a draft GitHub release. Newly
 added CI jobs still need their first successful run.
 
+## Deploy the browser app to GitHub Pages
+
+In the repository's **Settings → Pages**, set **Build and deployment → Source**
+to **GitHub Actions**. The
+[`deploy-pages.yml`](./.github/workflows/deploy-pages.yml) workflow builds
+`desktop/dist` and deploys it on pushes to `main`; it can also be started with
+**Run workflow** from the Actions tab. The Vite build uses relative asset URLs,
+so it works at the repository's GitHub Pages project-site path.
+
+GitHub Pages hosts only the browser app shell, not the Rust API or database.
+To sign in and use data features, host a compatible API separately, configure
+its `CORS_ALLOWED_ORIGINS` with the Pages site's origin, then open
+**Overview → Custom API** in the deployed app and enter that API origin.
+
 ### Prerequisites
 
 - Windows: Rust stable/MSVC, Visual Studio C++ Build Tools and Windows SDK,
