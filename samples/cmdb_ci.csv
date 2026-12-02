@@ -1,0 +1,4 @@
+name,ci_class,operational_status
+Example application server,server,operational
+Example customer portal,application,operational
+Example staging database,database,installed

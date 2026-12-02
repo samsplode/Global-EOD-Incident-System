@@ -1,0 +1,149 @@
+name: Build desktop and Android releases
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows desktop installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install NSIS
+        run: choco install nsis --no-progress -y
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Build installer
+        working-directory: desktop
+        run: npm run tauri:build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: global-eod-windows
+          path: desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux desktop packages
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential curl file libayatana-appindicator3-dev libfuse2 libxdo-dev \
+            libssl-dev libwebkit2gtk-4.1-dev librsvg2-dev patchelf \
+            wget xdg-utils
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Build Linux packages
+        working-directory: desktop
+        run: npm run tauri:build:linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: global-eod-linux
+          path: |
+            desktop/src-tauri/target/release/bundle/deb/*.deb
+            desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+
+  macos:
+    name: macOS desktop disk image
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Build disk image
+        working-directory: desktop
+        run: npm run tauri:build:macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: global-eod-macos
+          path: desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
+  android:
+    name: Android installable test APK
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Initialize Android project
+        working-directory: desktop
+        run: npm run tauri -- android init --ci
+      - name: Build installable debug APK
+        working-directory: desktop
+        run: npm run tauri:build:android:test-apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: global-eod-android-debug-apk
+          path: desktop/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+  publish-tagged-release:
+    name: Publish tagged release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, linux, macos, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: release-assets/**/*
+          body: |
+            The Android APK is a debug-signed standalone build for controlled installation. Validate installation and data migration in the intended environment; repeat upgrades may require a stable signing identity.

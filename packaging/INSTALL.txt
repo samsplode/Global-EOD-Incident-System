@@ -1,0 +1,30 @@
+Global EOD Incident System server install bundle
+
+This bundle installs the Rust API server and uses an embedded SQLite database.
+No database server or manual migration step is required. By default, the
+database is created at data/global_eod_incident_system.sqlite3 relative to the server's working
+directory. Set DATABASE_PATH to choose another SQLite file.
+
+Windows:
+  1. Extract the complete ZIP file.
+  2. Open PowerShell in the extracted folder.
+  3. Run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+  4. On first startup, set $env:BOOTSTRAP_ADMIN_USERNAME and
+     $env:BOOTSTRAP_ADMIN_PASSWORD (at least 12 characters).
+  5. Optionally set $env:DATABASE_PATH to choose the SQLite file and
+     $env:JWT_SECRET to a stable value of at least 32 bytes.
+  6. Start with: & "$env:LOCALAPPDATA\Programs\Global EOD Incident System\run.ps1"
+  7. Check GET http://127.0.0.1:8080/health
+  8. Uninstall with the installed uninstall.ps1 script.
+
+Linux:
+  1. Extract the complete tar.gz archive.
+  2. Run: ./install.sh
+  3. Ensure "$HOME/.local/bin" is on PATH.
+  4. On first startup, export BOOTSTRAP_ADMIN_USERNAME and
+     BOOTSTRAP_ADMIN_PASSWORD (at least 12 characters).
+  5. Optionally set DATABASE_PATH to choose the SQLite file and JWT_SECRET
+     to a stable value of at least 32 bytes.
+  6. Start with: global-eod-incident-system-server
+  7. Check GET http://127.0.0.1:8080/health
+  8. Uninstall with: "$HOME/.local/opt/global-eod-incident-system/uninstall.sh"

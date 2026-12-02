@@ -1,0 +1,6 @@
+/target/
+/dist/
+**/node_modules/
+/desktop/dist/
+/desktop/src-tauri/target/
+/desktop/src-tauri/resources/global-eod-incident-system-mcp*

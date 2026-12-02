@@ -1,0 +1,40 @@
+name: Build install bundles
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.os }} install bundle
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            build-script: scripts/build-windows.ps1
+            artifact-glob: dist/*.zip
+          - os: ubuntu-latest
+            build-script: scripts/build-linux.sh
+            artifact-glob: dist/*.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./${{ matrix.build-script }}
+      - name: Build Linux bundle
+        if: runner.os == 'Linux'
+        run: ./${{ matrix.build-script }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: global-eod-incident-system-${{ runner.os }}-install
+          path: ${{ matrix.artifact-glob }}
+          if-no-files-found: error

@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/global-eod-incident-system-mcp*": "bin/"
+    }
+  }
+}
