@@ -17,7 +17,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
-    http::StatusCode,
+    http::{HeaderValue, Method, StatusCode, header},
     middleware,
     routing::{get, post},
 };
@@ -28,7 +28,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use tokio::{net::TcpListener, task::JoinHandle};
-use tower_http::trace::TraceLayer;
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -79,7 +79,7 @@ impl EmbeddedApi {
                 .local_addr()
                 .map_err(|error| format!("Could not read embedded API address: {error}"))?
         );
-        let app = api_router(state.clone());
+        let app = api_router(state.clone(), CorsLayer::new());
         let server = tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, app).await {
                 tracing::error!(%error, "embedded API server stopped");
@@ -141,16 +141,18 @@ pub async fn run_standalone() -> Result<(), String> {
         .parse()
         .map_err(|error| format!("Invalid BIND_ADDRESS: {error}"))?;
     let state = AppState::new(db, jwt_secret_from_env()?);
+    let allowed_origins = env::var("CORS_ALLOWED_ORIGINS").unwrap_or_default();
+    let cors = api_cors_layer(&allowed_origins)?;
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(|error| format!("Could not bind API: {error}"))?;
     tracing::info!(address = %listener.local_addr().map_err(|e| e.to_string())?, "API listening");
-    axum::serve(listener, api_router(state))
+    axum::serve(listener, api_router(state, cors))
         .await
         .map_err(|error| format!("API server failed: {error}"))
 }
 
-fn api_router(state: AppState) -> Router {
+fn api_router(state: AppState, cors: CorsLayer) -> Router {
     let protected_api = Router::new()
         .route("/auth/me", get(auth::current_user))
         .merge(records::router())
@@ -164,9 +166,55 @@ fn api_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/v1/auth/login", post(auth::login))
         .nest("/api/v1", protected_api)
+        .layer(cors)
         .layer(TraceLayer::new_for_http())
         .layer(DefaultBodyLimit::max(2_000_000))
         .with_state(state)
+}
+
+fn api_cors_layer(configured_origins: &str) -> Result<CorsLayer, String> {
+    let mut origins = Vec::new();
+    for origin in configured_origins
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let Some((scheme, authority)) = origin.split_once("://") else {
+            return Err(format!(
+                "Invalid CORS origin '{origin}'. Use an HTTP(S) origin."
+            ));
+        };
+        if !matches!(scheme, "http" | "https")
+            || authority.is_empty()
+            || authority
+                .chars()
+                .any(|character| matches!(character, '/' | '?' | '#' | '@' | '*'))
+        {
+            return Err(format!(
+                "Invalid CORS origin '{origin}'. Use an HTTP(S) origin without a path."
+            ));
+        }
+        origins.push(
+            HeaderValue::try_from(origin)
+                .map_err(|error| format!("Invalid CORS origin '{origin}': {error}"))?,
+        );
+    }
+
+    let cors = CorsLayer::new()
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .max_age(Duration::from_secs(3600));
+    if origins.is_empty() {
+        Ok(cors)
+    } else {
+        Ok(cors.allow_origin(origins))
+    }
 }
 
 /// Starts the MCP stdio server against the configured local SQLite database.
@@ -176,7 +224,7 @@ fn api_router(state: AppState) -> Router {
 pub async fn run_mcp_stdio() -> Result<(), String> {
     let db = open_configured_database().await?;
     let state = AppState::new(db, jwt_secret_from_env()?);
-    let app = api_router(state);
+    let app = api_router(state, CorsLayer::new());
     let username = env::var("GLOBAL_EOD_MCP_USERNAME")
         .map_err(|_| "Set GLOBAL_EOD_MCP_USERNAME for MCP authentication.".to_owned())?;
     let password = env::var("GLOBAL_EOD_MCP_PASSWORD")
@@ -313,6 +361,15 @@ mod tests {
     use std::fs;
     use std::str::FromStr;
 
+    #[test]
+    fn cors_configuration_requires_exact_http_origins() {
+        assert!(api_cors_layer("https://web.example.com, http://localhost:5173").is_ok());
+        assert!(api_cors_layer("").is_ok());
+        assert!(api_cors_layer("*").is_err());
+        assert!(api_cors_layer("https://web.example.com/path").is_err());
+        assert!(api_cors_layer("ftp://web.example.com").is_err());
+    }
+
     #[tokio::test]
     async fn sqlite_migrations_seed_metadata_roles_groups_and_acls() {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")
@@ -355,10 +412,13 @@ mod tests {
         assert_eq!(group_count, 2);
         assert!(acl_count > 0);
         assert_eq!(choices_count, 11);
-        let _router = api_router(AppState::new(
-            db.clone(),
-            "test-jwt-secret-with-at-least-32-bytes".to_owned(),
-        ));
+        let _router = api_router(
+            AppState::new(
+                db.clone(),
+                "test-jwt-secret-with-at-least-32-bytes".to_owned(),
+            ),
+            CorsLayer::new(),
+        );
         db.close().await;
     }
 

@@ -15,6 +15,35 @@ implementing the Global EOD versioned REST API. Only one API origin is
 supported; PostgreSQL, endpoint failover, and AWS/Bluewater provider
 integration are not implemented.
 
+## Run as a static browser client
+
+From this directory, run `npm run build` and publish the generated `dist/`
+directory to a static web host. The production build uses relative asset URLs,
+includes a web manifest, and caches its app shell with a service worker. Service
+workers require HTTPS, except on localhost. React and Vite remain source/build
+dependencies; they are bundled into the static assets.
+
+The browser client defaults its API origin to the web app's origin. For a
+same-origin deployment, reverse-proxy `/health` and `/api/v1/` to the API. For a
+separate API origin, configure the API server's `CORS_ALLOWED_ORIGINS` with the
+exact comma-separated web origins, for example
+`https://web.example.com,https://admin.example.com`; wildcard origins are not
+accepted. The browser client requires an existing API account; first-admin
+setup remains a desktop/API deployment operation.
+
+In the browser, table lists, schemas, and record pages are cached in IndexedDB
+per API origin and account. Record creates and updates that fail due to network
+connectivity are saved to a durable local queue and retried after reconnect or
+the next sign-in. Bearer tokens are not persisted, so offline queued writes
+cannot be replayed until a user signs in again. CSV imports, deletes, and admin
+changes are not queued. Delivery is best-effort at-least-once: a connection
+loss after the server commits a create but before its acknowledgement can cause
+a duplicate on retry; idempotency is not implemented yet. Clearing site data
+also clears its offline snapshots and queued writes. The local cache contains
+ACL-filtered business data and queued payloads in the browser profile; use only
+trusted devices and clear site data when that local copy should be removed.
+Offline snapshots cannot reflect permission changes made on the server.
+
 ## Windows prerequisites
 
 - Node.js 20.19+ or 22.12+

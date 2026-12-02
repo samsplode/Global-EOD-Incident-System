@@ -818,10 +818,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let app = crate::api_router(crate::state::AppState::new(
-            db.clone(),
-            "test-jwt-secret-with-at-least-32-bytes".to_owned(),
-        ));
+        let app = crate::api_router(
+            crate::state::AppState::new(
+                db.clone(),
+                "test-jwt-secret-with-at-least-32-bytes".to_owned(),
+            ),
+            tower_http::cors::CorsLayer::new(),
+        );
         let server =
             McpServer::authenticate(app.clone(), "mcp-test-admin", "a-long-mcp-test-password")
                 .await

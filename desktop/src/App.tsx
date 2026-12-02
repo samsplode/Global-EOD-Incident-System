@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import explodexLogo from "./assets/explodex.svg";
+import {
+  addPendingMutation,
+  cacheResponse,
+  listPendingMutations,
+  readCachedResponse,
+  removePendingMutation,
+  updatePendingMutationError,
+  type PendingMutation,
+  type PendingRecordView,
+} from "./browserOffline";
 import { getSampleCsv } from "./sampleData";
 import "./App.css";
 
@@ -101,15 +111,7 @@ type TableSchema = {
   can_update: boolean;
   can_delete: boolean;
 };
-type RecordView = {
-  sys_id: string;
-  data: Record<string, unknown>;
-  sys_created_on: string;
-  sys_created_by: string | null;
-  sys_updated_on: string;
-  sys_updated_by: string | null;
-  sys_mod_count: number;
-};
+type RecordView = PendingRecordView;
 type RecordPage = { records: RecordView[]; next_offset: number | null };
 type Role = { sys_id: string; name: string; description: string };
 type AdminUser = {
@@ -135,7 +137,7 @@ type Acl = {
   group_name: string | null;
   condition: Record<string, unknown>;
 };
-type LoginResponse = { access_token: string; user: { display_name: string } };
+type LoginResponse = { access_token: string; user: { sys_id: string; display_name: string } };
 type ImportResult = { imported: number; sys_ids: string[] };
 type Page = "overview" | "data" | "access";
 
@@ -156,28 +158,193 @@ async function apiRequest<T>(
   body?: string,
   contentType?: string,
   query?: string,
+  cacheScope?: string,
+  onCacheFallback?: () => void,
 ): Promise<T | undefined> {
-  const response = await invoke<ApiResponse>("request_api", {
-    apiUrl,
-    method,
-    path,
-    query: query ?? null,
-    token: token ?? null,
-    body: body ?? null,
-    contentType: contentType ?? null,
-  });
-  if (response.status < 200 || response.status >= 300) {
-    let message = `The API returned HTTP ${response.status}.`;
+  const cachePath = query ? `${path}?${query}` : path;
+  if (isTauri()) {
+    const response = await invoke<ApiResponse>("request_api", {
+      apiUrl,
+      method,
+      path,
+      query: query ?? null,
+      token: token ?? null,
+      body: body ?? null,
+      contentType: contentType ?? null,
+    });
+    return parseApiResponse<T>(response.status, response.body);
+  }
+
+  const url = browserApiUrl(apiUrl, path, query);
+  const headers = new Headers();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (body !== undefined) headers.set("Content-Type", contentType ?? "application/json");
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method,
+      headers,
+      body,
+      credentials: "omit",
+      redirect: "error",
+    });
+  } catch {
+    return readOfflineResponse<T>(apiUrl, method, cachePath, cacheScope, onCacheFallback);
+  }
+
+  let responseBody: string;
+  try {
+    responseBody = await response.text();
+  } catch {
+    return readOfflineResponse<T>(apiUrl, method, cachePath, cacheScope, onCacheFallback);
+  }
+  const result = parseApiResponse<T>(response.status, responseBody);
+  if (method === "GET" && cacheScope) {
+    await cacheResponse(apiUrl, cacheScope, cachePath, responseBody);
+  }
+  return result;
+}
+
+function parseApiResponse<T>(status: number, body: string): T | undefined {
+  if (status < 200 || status >= 300) {
+    let message = `The API returned HTTP ${status}.`;
     try {
-      const payload = JSON.parse(response.body) as { error?: string };
+      const payload = JSON.parse(body) as { error?: string };
       message = payload.error || message;
     } catch {
-      if (response.body) message = response.body;
+      if (body) message = body;
     }
     throw new Error(message);
   }
-  if (!response.body) return undefined;
-  return JSON.parse(response.body) as T;
+  if (!body) return undefined;
+  return JSON.parse(body) as T;
+}
+
+class ApiNetworkError extends Error {
+  constructor() {
+    super("Could not reach the API. Check the connection and API endpoint.");
+    this.name = "ApiNetworkError";
+  }
+}
+
+function apiOrigin(apiUrl: string): URL {
+  let url: URL;
+  try {
+    url = new URL(apiUrl.trim());
+  } catch {
+    throw new Error("Enter a valid API base URL.");
+  }
+  if (
+    !["http:", "https:"].includes(url.protocol)
+    || !url.hostname
+    || url.username
+    || url.password
+    || !["", "/"].includes(url.pathname)
+    || url.search
+    || url.hash
+  ) {
+    throw new Error("Use an HTTP(S) API origin without credentials, path, query, or fragment.");
+  }
+  return new URL(url.origin);
+}
+
+function browserApiUrl(apiUrl: string, path: string, query?: string): URL {
+  if (
+    !path.startsWith("/api/v1/")
+    || path.includes("..")
+    || path.includes("?")
+    || path.includes("#")
+    || path.includes("\\")
+  ) {
+    throw new Error("API requests must use a versioned API path.");
+  }
+  const url = new URL(path, apiOrigin(apiUrl));
+  url.search = query ?? "";
+  return url;
+}
+
+async function readOfflineResponse<T>(
+  apiUrl: string,
+  method: string,
+  cachePath: string,
+  cacheScope?: string,
+  onCacheFallback?: () => void,
+): Promise<T | undefined> {
+  if (method === "GET" && cacheScope) {
+    const cached = await readCachedResponse<T>(apiUrl, cacheScope, cachePath);
+    if (cached !== undefined) {
+      onCacheFallback?.();
+      return cached;
+    }
+  }
+  throw new ApiNetworkError();
+}
+
+async function checkApiHealth(apiUrl: string): Promise<ApiHealth> {
+  if (isTauri()) return invoke<ApiHealth>("check_api", { apiUrl });
+  let response: Response;
+  try {
+    response = await fetch(new URL("/health", apiOrigin(apiUrl)), {
+      credentials: "omit",
+      redirect: "error",
+    });
+  } catch {
+    throw new ApiNetworkError();
+  }
+  if (!response.ok) throw new Error(`The API returned HTTP ${response.status}.`);
+  let health: unknown;
+  try {
+    health = await response.json() as unknown;
+  } catch {
+    throw new Error("The API returned an invalid health response.");
+  }
+  if (
+    typeof health !== "object"
+    || health === null
+    || !("status" in health)
+    || !("database" in health)
+    || !["ok", "degraded"].includes(String(health.status))
+    || !["ok", "unavailable"].includes(String(health.database))
+  ) {
+    throw new Error("The API returned an invalid health response.");
+  }
+  return health as ApiHealth;
+}
+
+function applyPendingRecordChanges(
+  records: RecordView[],
+  mutations: PendingMutation[],
+  tableName: string,
+): RecordView[] {
+  const collectionPath = `/api/v1/tables/${encodeURIComponent(tableName)}/records`;
+  let visibleRecords = [...records];
+  for (const mutation of mutations) {
+    if (mutation.path === collectionPath && mutation.method === "POST" && mutation.localRecord) {
+      if (!visibleRecords.some((record) => record.sys_id === mutation.localRecord?.sys_id)) {
+        visibleRecords.unshift(mutation.localRecord);
+      }
+      continue;
+    }
+    if (mutation.method !== "PATCH" || !mutation.path.startsWith(`${collectionPath}/`)) continue;
+    const recordId = decodeURIComponent(mutation.path.slice(collectionPath.length + 1));
+    const patch = JSON.parse(mutation.body) as Record<string, unknown>;
+    visibleRecords = visibleRecords.map((record) => record.sys_id === recordId
+      ? {
+          ...record,
+          data: { ...record.data, ...patch },
+          sys_updated_on: new Date(mutation.createdAt).toISOString(),
+          sys_mod_count: record.sys_mod_count + 1,
+          is_pending: true,
+        }
+      : record);
+  }
+  return visibleRecords.map((record) => mutations.some((mutation) =>
+    (mutation.method === "POST" && mutation.path === collectionPath
+      && mutation.localRecord?.sys_id === record.sys_id)
+    || (mutation.method === "PATCH"
+      && mutation.path.startsWith(`${collectionPath}/`)
+      && mutation.path.endsWith(`/${record.sys_id}`)),
+  ) ? { ...record, is_pending: true } : record);
 }
 
 function messageFrom(reason: unknown): string {
@@ -232,6 +399,8 @@ function App() {
   const [selectedTable, setSelectedTable] = useState("");
   const [schema, setSchema] = useState<TableSchema | null>(null);
   const [records, setRecords] = useState<RecordView[]>([]);
+  const [pendingWriteCount, setPendingWriteCount] = useState(0);
+  const [isSyncingWrites, setIsSyncingWrites] = useState(false);
   const [recordPage, setRecordPage] = useState(0);
   const [recordPageOffsets, setRecordPageOffsets] = useState<number[]>([0]);
   const [nextRecordOffset, setNextRecordOffset] = useState<number | null>(null);
@@ -266,6 +435,7 @@ function App() {
     group_id: "",
     condition: "{}",
   });
+  const replayingWrites = useRef(false);
   const tableSearchTerm = tableSearch.trim().toLowerCase().replace(/\.list$/, "");
   const tableSuggestions = tables
     .filter((table) =>
@@ -301,6 +471,30 @@ function App() {
     let active = true;
     async function initializeLocalWorkspace() {
       try {
+        if (!isTauri()) {
+          let savedApiUrl = "";
+          let savedApiMode = "";
+          try {
+            savedApiUrl = window.localStorage.getItem("global-eod-incident-system.api-url")?.trim() ?? "";
+            savedApiMode = window.localStorage.getItem("global-eod-incident-system.api-mode") ?? "";
+          } catch (reason) {
+            setError(`Could not load the saved API endpoint: ${messageFrom(reason)}`);
+          }
+          const useSavedCustomEndpoint = savedApiMode === "custom" && Boolean(savedApiUrl);
+          const selectedApiUrl = useSavedCustomEndpoint ? savedApiUrl : window.location.origin;
+          setCustomApiUrl(useSavedCustomEndpoint ? savedApiUrl : "");
+          setApiUrl(selectedApiUrl);
+          setIsLocalEmbedded(false);
+          setSetupRequired(false);
+          try {
+            const endpointHealth = await checkApiHealth(selectedApiUrl);
+            if (active) setHealth(endpointHealth);
+          } catch (reason) {
+            if (active) setError(messageFrom(reason));
+          }
+          return;
+        }
+
         const embeddedApiUrl = await invoke<string>("local_api_url");
         if (!active) return;
         setLocalApiUrl(embeddedApiUrl);
@@ -319,7 +513,7 @@ function App() {
         setApiUrl(selectedApiUrl);
         setIsLocalEmbedded(useEmbeddedApi);
         setSetupRequired(useEmbeddedApi ? await invoke<boolean>("needs_admin_setup") : false);
-        const endpointHealth = await invoke<ApiHealth>("check_api", { apiUrl: selectedApiUrl });
+        const endpointHealth = await checkApiHealth(selectedApiUrl);
         if (active) setHealth(endpointHealth);
       } catch (reason) {
         if (active) {
@@ -347,6 +541,8 @@ function App() {
     setSelectedTable("");
     setSchema(null);
     setRecords([]);
+    setPendingWriteCount(0);
+    setPendingWriteCount(0);
     setRecordSort(null);
     setNextRecordOffset(null);
     setPage("overview");
@@ -410,7 +606,7 @@ function App() {
     setHealth(null);
     setError(null);
     try {
-      const result = await invoke<ApiHealth>("check_api", { apiUrl });
+      const result = await checkApiHealth(apiUrl);
       setHealth(result);
       if (result.status !== "ok" || result.database !== "ok") {
         setError("The API or database is unavailable.");
@@ -422,12 +618,21 @@ function App() {
     }
   }
 
-  async function loadTables(authToken: string, preferredTable?: string) {
+  async function loadTables(
+    authToken: string,
+    preferredTable?: string,
+    cacheScope = currentUser?.sys_id,
+  ): Promise<string | undefined> {
     const result = await apiRequest<TableView[]>(
       apiUrl,
       "GET",
       "/api/v1/tables",
       authToken,
+      undefined,
+      undefined,
+      undefined,
+      cacheScope,
+      () => setNotice("Showing a saved offline snapshot. Reconnect to refresh this data."),
     );
     const availableTables = result ?? [];
     setTables(availableTables);
@@ -435,8 +640,9 @@ function App() {
       ?? availableTables.find((table) => table.can_read || table.can_create);
     if (first) {
       setRecordSort(null);
-      await selectTable(first.name, authToken, availableTables, 0, true, null);
+      await selectTable(first.name, authToken, availableTables, 0, true, null, cacheScope);
     }
+    return first?.name;
   }
 
   async function selectTable(
@@ -446,6 +652,7 @@ function App() {
     offset = 0,
     resetPagination = true,
     sort: RecordSort = recordSort,
+    cacheScope = currentUser?.sys_id,
   ) {
     setSelectedTable(tableName);
     setTableSearch(`${tableName}.list`);
@@ -478,6 +685,11 @@ function App() {
           "GET",
           `/api/v1/tables/${tableName}/schema`,
           authToken,
+          undefined,
+          undefined,
+          undefined,
+          cacheScope,
+          () => setNotice("Showing a saved offline snapshot. Reconnect to refresh this data."),
         ),
         selected?.can_read
           ? apiRequest<RecordPage>(
@@ -488,11 +700,17 @@ function App() {
               undefined,
               undefined,
               query.toString(),
+              cacheScope,
+              () => setNotice("Showing a saved offline snapshot. Reconnect to refresh this data."),
             )
           : Promise.resolve(undefined),
       ]);
       setSchema(tableSchema ?? null);
-      setRecords(tableRecords?.records ?? []);
+      const currentRecords = tableRecords?.records ?? [];
+      const pendingMutations = !isTauri() && cacheScope
+        ? await listPendingMutations(apiUrl, cacheScope)
+        : [];
+      setRecords(applyPendingRecordChanges(currentRecords, pendingMutations, tableName));
       setNextRecordOffset(tableRecords?.next_offset ?? null);
       setFormValues(
         Object.fromEntries(
@@ -599,14 +817,15 @@ function App() {
       if (!result) throw new Error("The API returned an empty login response.");
       setToken(result.access_token);
       setCurrentUser({
-        sys_id: "",
+        sys_id: result.user.sys_id,
         display_name: result.user.display_name,
         roles: [],
       });
       setPassword("");
-      await loadTables(result.access_token);
+      const firstTable = await loadTables(result.access_token, undefined, result.user.sys_id);
       setPage("data");
       setNotice(`Signed in as ${result.user.display_name}.`);
+      await replayPendingWrites(result.access_token, result.user.sys_id, firstTable);
     } catch (reason) {
       setToken(null);
       setCurrentUser(null);
@@ -618,6 +837,10 @@ function App() {
 
   async function createInitialAdmin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!isTauri()) {
+      setError("Create the first administrator through the API deployment before using the browser client.");
+      return;
+    }
     setError(null);
     setNotice(null);
     if (bootstrapPassword !== bootstrapPasswordConfirm) {
@@ -824,13 +1047,30 @@ function App() {
           data[field.name] = value;
         }
       }
-      await apiRequest(
-        apiUrl,
-        "POST",
-        `/api/v1/tables/${schema.name}/records`,
-        token,
-        JSON.stringify(data),
-      );
+      const path = `/api/v1/tables/${encodeURIComponent(schema.name)}/records`;
+      const body = JSON.stringify(data);
+      try {
+        await apiRequest(apiUrl, "POST", path, token, body);
+      } catch (reason) {
+        if (isTauri() || !(reason instanceof ApiNetworkError) || !currentUser) throw reason;
+        const now = new Date().toISOString();
+        const localRecord: RecordView = {
+          sys_id: crypto.randomUUID(),
+          data,
+          sys_created_on: now,
+          sys_created_by: currentUser.sys_id,
+          sys_updated_on: now,
+          sys_updated_by: currentUser.sys_id,
+          sys_mod_count: 0,
+          is_pending: true,
+          is_local_only: true,
+        };
+        await queueRecordMutation("POST", path, body, localRecord);
+        setRecords((visibleRecords) => [localRecord, ...visibleRecords].slice(0, RECORDS_PER_PAGE));
+        setFormValues({});
+        setNotice("Record saved on this browser and queued to sync when the API is reachable.");
+        return true;
+      }
       setFormValues({});
       await selectTable(schema.name);
       setNotice("Record created.");
@@ -914,13 +1154,25 @@ function App() {
     setNotice(null);
     setIsBusy(true);
     try {
-      await apiRequest(
-        apiUrl,
-        "PATCH",
-        `/api/v1/tables/${tableName}/records/${recordId}`,
-        token,
-        JSON.stringify(patch),
-      );
+      const path = `/api/v1/tables/${encodeURIComponent(tableName)}/records/${encodeURIComponent(recordId)}`;
+      const body = JSON.stringify(patch);
+      try {
+        await apiRequest(apiUrl, "PATCH", path, token, body);
+      } catch (reason) {
+        if (isTauri() || !(reason instanceof ApiNetworkError) || !currentUser) throw reason;
+        await queueRecordMutation("PATCH", path, body);
+        setRecords((visibleRecords) => visibleRecords.map((record) => record.sys_id === recordId
+          ? {
+              ...record,
+              data: { ...record.data, ...patch },
+              sys_updated_on: new Date().toISOString(),
+              sys_mod_count: record.sys_mod_count + 1,
+              is_pending: true,
+            }
+          : record));
+        setNotice("Changes saved on this browser and queued to sync when the API is reachable.");
+        return true;
+      }
       await selectTable(
         tableName,
         token,
@@ -937,6 +1189,80 @@ function App() {
       setIsBusy(false);
     }
   }
+
+  async function queueRecordMutation(
+    method: PendingMutation["method"],
+    path: string,
+    body: string,
+    localRecord: RecordView | null = null,
+  ) {
+    if (!currentUser) throw new Error("Sign in before saving an offline change.");
+    const pending = await listPendingMutations(apiUrl, currentUser.sys_id);
+    await addPendingMutation({
+      id: crypto.randomUUID(),
+      endpoint: apiUrl,
+      userId: currentUser.sys_id,
+      method,
+      path,
+      body,
+      contentType: "application/json",
+      createdAt: Date.now(),
+      localRecord,
+      lastError: null,
+    });
+    setPendingWriteCount(pending.length + 1);
+  }
+
+  async function replayPendingWrites(
+    authToken = token,
+    userId = currentUser?.sys_id,
+    tableToRefresh = selectedTable,
+  ) {
+    if (isTauri() || !authToken || !userId || replayingWrites.current) return;
+    replayingWrites.current = true;
+    setIsSyncingWrites(true);
+    try {
+      const pending = await listPendingMutations(apiUrl, userId);
+      setPendingWriteCount(pending.length);
+      let synced = 0;
+      for (const mutation of pending) {
+        try {
+          await apiRequest(
+            apiUrl,
+            mutation.method,
+            mutation.path,
+            authToken,
+            mutation.body,
+            mutation.contentType,
+          );
+          await removePendingMutation(mutation.id);
+          synced += 1;
+          setPendingWriteCount(pending.length - synced);
+        } catch (reason) {
+          const errorMessage = messageFrom(reason);
+          await updatePendingMutationError(mutation.id, errorMessage);
+          setError(`Could not sync a saved offline write: ${errorMessage}. It remains queued.`);
+          return;
+        }
+      }
+      if (synced) {
+        if (tableToRefresh) await loadTables(authToken, tableToRefresh, userId);
+        setNotice(`${synced} saved offline ${synced === 1 ? "write" : "writes"} synced.`);
+      }
+    } catch (reason) {
+      setError(`Could not read the saved offline writes: ${messageFrom(reason)}`);
+    } finally {
+      replayingWrites.current = false;
+      setIsSyncingWrites(false);
+    }
+  }
+
+  useEffect(() => {
+    if (isTauri() || !token || !currentUser) return;
+    const retryWhenOnline = () => void replayPendingWrites();
+    window.addEventListener("online", retryWhenOnline);
+    return () => window.removeEventListener("online", retryWhenOnline);
+  }, [apiUrl, currentUser?.sys_id, token]);
 
   async function createUser(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1077,7 +1403,7 @@ function App() {
           <span className={`footer-dot ${token ? "" : "disconnected"}`} />
           <div>
             <div className="footer-title">{currentUser?.display_name ?? "LOCAL WORKSPACE"}</div>
-            <div className="footer-subtitle">{token ? "Authenticated session" : "Desktop client"}</div>
+            <div className="footer-subtitle">{token ? "Authenticated session" : isTauri() ? "Desktop client" : "Browser client"}</div>
           </div>
         </div>
       </aside>
@@ -1164,6 +1490,14 @@ function App() {
         )}
 
         <main className="content">
+          {pendingWriteCount > 0 && (
+            <div className="offline-queue-banner" role="status">
+              <span>{pendingWriteCount} offline {pendingWriteCount === 1 ? "write is" : "writes are"} waiting to sync.</span>
+              <button type="button" onClick={() => void replayPendingWrites()} disabled={isSyncingWrites}>
+                {isSyncingWrites ? "Syncing..." : "Sync now"}
+              </button>
+            </div>
+          )}
           {page === "overview" && (
             <Overview
               apiUrl={apiUrl}
@@ -1819,9 +2153,9 @@ function DataWorkspace(props: {
                       >
                         <td>
                           {hasInlineEdit
-                            ? <button className="record-open" type="button" onClick={() => beginInlineEdit(record)} disabled={props.isBusy || props.isLoadingTable}>{recordTitle(record, props.schema, visibleColumnNames)}</button>
+                            ? <button className="record-open" type="button" onClick={() => beginInlineEdit(record)} disabled={props.isBusy || props.isLoadingTable || record.is_local_only}>{recordTitle(record, props.schema, visibleColumnNames)}</button>
                             : <span>{recordTitle(record, props.schema, visibleColumnNames)}</span>}
-                          <small>{record.sys_id.slice(0, 8)}</small>
+                          <small>{record.is_pending ? "Pending sync" : record.sys_id.slice(0, 8)}</small>
                         </td>
                         {visibleFields.map((field) => (
                           <td key={field.name}>
@@ -1844,7 +2178,7 @@ function DataWorkspace(props: {
                                 {editError && <span className="inline-edit-error" role="alert">{editError}</span>}
                               </>
                             ) : (
-                              <button className="inline-action" type="button" onClick={() => beginInlineEdit(record)} disabled={props.isBusy || props.isLoadingTable}>Edit</button>
+                              <button className="inline-action" type="button" onClick={() => beginInlineEdit(record)} disabled={props.isBusy || props.isLoadingTable || record.is_local_only}>Edit</button>
                             )}
                           </td>
                         )}

@@ -273,6 +273,37 @@ a:focus-visible {
   padding: 37px 42px 25px;
 }
 
+.offline-queue-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+  padding: 10px 12px;
+  color: #355a56;
+  background: #edf8f5;
+  border: 1px solid #cfe9e1;
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.offline-queue-banner button {
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  color: #fff;
+  background: #1b8c80;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.offline-queue-banner button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
 .page-heading {
   display: flex;
   align-items: flex-end;
@@ -2150,6 +2181,12 @@ td small {
   border-color: #285a4d;
 }
 
+[data-theme="dark"] .offline-queue-banner {
+  color: #a4d9cf;
+  background: #15362f;
+  border-color: #285a4d;
+}
+
 [data-theme="dark"] .error-message {
   color: #f1bd9b;
   background: #392a22;
@@ -2633,6 +2670,11 @@ td small {
   }
 
   .connection-banner {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .offline-queue-banner {
     align-items: flex-start;
     flex-wrap: wrap;
   }

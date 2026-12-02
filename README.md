@@ -50,11 +50,21 @@ for current architecture, limitations, and next steps.
 
 ### Requested work that needs continued development
 
-- [ ] Build a dependency-minimized static web client. The current UI still uses
-  React and Vite; its generated assets can be hosted statically, but it does not
-  yet provide a standalone offline browser experience.
+- [ ] Build a dependency-minimized static web client. A static browser/PWA
+  runtime is in place, but the UI still uses React and Vite and only the app
+  shell is currently available offline.
+  - [x] Add a browser runtime, relative static asset paths, installable web
+    manifest, and offline-cached application shell.
+  - [ ] Replace the React/Vite client implementation and verify the full
+    browser deployment workflow.
 - [ ] Add a browser-local data store and durable offline write queue, with
   restart/recovery behavior verified on supported browsers.
+  - [x] Cache authenticated table/schema/record-page responses in IndexedDB
+    and queue record creates/updates for replay after reconnect and sign-in.
+  - [x] Verify that an IndexedDB snapshot and pending update survive a browser
+    page reload in Chromium.
+  - [ ] Verify restart/recovery across the supported browser matrix and define
+    retry/idempotency behavior for every write type.
 - [ ] Define authenticated sync pull/push, per-device identity, acknowledgments,
   idempotency, domain/field ACL filtering, and schema-change events. The new
   local event log is internal only and is not exposed as a sync API.
