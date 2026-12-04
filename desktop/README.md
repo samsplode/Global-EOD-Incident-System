@@ -34,19 +34,35 @@ setup remains a desktop/API deployment operation.
 In the browser, table lists, schemas, and record pages are cached in IndexedDB
 per API origin and account. Record creates and updates that fail due to network
 connectivity are saved to a durable local queue and retried after reconnect or
-the next sign-in. Bearer tokens are not persisted, so offline queued writes
-cannot be replayed until a user signs in again. CSV imports, deletes, and admin
-changes are not queued. Delivery is best-effort at-least-once: a connection
-loss after the server commits a create but before its acknowledgement can cause
-a duplicate on retry; idempotency is not implemented yet. Clearing site data
-also clears its offline snapshots and queued writes. The local cache contains
+the next sign-in. Authorized record deletes are also queued and the record is
+removed from the browser-visible snapshot immediately. Bearer tokens are not
+persisted, so offline queued writes cannot be replayed until a user signs in
+again. CSV imports and admin changes are not queued. Delivery is best-effort
+at-least-once: a connection loss after the server commits a write but before its
+acknowledgement can cause a duplicate or replay edge case; idempotency is not
+implemented yet. Queue entries persist their last error, attempt count, last
+attempt timestamp, and next-attempt timestamp. Create, update, and delete replay
+uses a shared 30-second-to-8-minute exponential backoff. Sign-in and manual
+retry bypass the wait. Clearing site data also clears its offline snapshots and
+queued writes. The local cache contains
 ACL-filtered business data and queued payloads in the browser profile; use only
 trusted devices and clear site data when that local copy should be removed.
 Offline snapshots cannot reflect permission changes made on the server.
+After a browser restart, the selected API origin restores the pending-write
+count from IndexedDB before sign-in, so queued writes remain visible.
+Run `npm run test:browser:offline -- --project=chromium` locally after installing
+Playwright browsers. GitHub Actions runs the same IndexedDB reload test in
+Chromium, Firefox, and WebKit.
+Each browser record create carries a stable Idempotency-Key, and the API stores
+the keyed result transactionally so a retried create returns the original record
+instead of creating a duplicate.
+Browser updates and deletes also carry stable mutation IDs as Idempotency-Key
+headers. Replayed updates return their stored acknowledgement and replays of
+deletes remain successful without applying the delete twice.
 
 ## Windows prerequisites
 
-- Node.js 20.19+ or 22.12+
+- Node.js 22.23.5 and npm 10.9.9 (the repository `.nvmrc` pins Node 22.23.5)
 - Rust stable with the MSVC Windows target
 - Visual Studio 2022 Build Tools with **Desktop development with C++** and a
   Windows SDK

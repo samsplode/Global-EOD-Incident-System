@@ -17,6 +17,11 @@ Rust-native, metadata-driven ITSM/ITOM platform foundation.
 - Tauri desktop client with health check, login, manual record entry, CSV
   import, built-in demo records, per-record field editing, and access-control
   screens.
+- GitHub Pages browser demo with a simulated REST API and persistent IndexedDB
+  workspace. It starts as a demo administrator and supports sample data,
+  record CRUD, custom tables/fields, and the access-control screens without a
+  hosted database. Demo permissions and authentication are illustrative only;
+  this is not a production security boundary or the Rust API.
 - MCP stdio server with tools, ACL-filtered resources, and ITSM workflow
   prompts. MCP calls authenticate as a configured Global EOD Incident System user and execute
   through the same REST router and authorization checks as the desktop/API.
@@ -51,23 +56,49 @@ for current architecture, limitations, and next steps.
 ### Requested work that needs continued development
 
 - [ ] Build a dependency-minimized static web client. A static browser/PWA
-  runtime is in place, but the UI still uses React and Vite and only the app
-  shell is currently available offline.
+  runtime is in place, but the UI still uses React and Vite. The browser demo
+  runs locally; connecting the browser client to the production API still
+  requires a reachable API service.
   - [x] Add a browser runtime, relative static asset paths, installable web
     manifest, and offline-cached application shell.
   - [ ] Replace the React/Vite client implementation and verify the full
     browser deployment workflow.
-- [ ] Add a browser-local data store and durable offline write queue, with
+- [x] Add a browser-local data store and durable offline write queue, with
   restart/recovery behavior verified on supported browsers.
+  - [x] Add an administrator demo backed by IndexedDB that simulates the
+    versioned API contract for local table, field, record, CSV, and admin
+    workflows on static hosting.
   - [x] Cache authenticated table/schema/record-page responses in IndexedDB
-    and queue record creates/updates for replay after reconnect and sign-in.
+      and queue record creates/updates/deletes for replay after reconnect and
+      sign-in.
+  - [x] Queue delete operations for replay after reconnect and remove deleted
+    records from the browser-visible offline snapshot while they are pending.
   - [x] Verify that an IndexedDB snapshot and pending update survive a browser
     page reload in Chromium.
-  - [ ] Verify restart/recovery across the supported browser matrix and define
-    retry/idempotency behavior for every write type.
+  - [x] Record replay failures with attempt counts and timestamps in the
+    durable IndexedDB queue; queued writes retry after sign-in or an online
+    event and remain retained until acknowledged by the API.
+  - [x] Use one bounded exponential retry policy for create, update, and delete
+    writes. Manual retry and sign-in bypass the backoff; online events respect
+    it. Durable mutation IDs and payloads remain stable across retries.
+  - [x] Add server idempotency acknowledgments for create, update, and delete
+    record writes. Stable mutation keys are reused across browser replay.
+  - [x] Forward stable `Idempotency-Key` headers through the native Tauri API
+    bridge, so create/update/delete replay uses the same server acknowledgment
+    contract in desktop and browser builds.
+  - [x] Restore the pending-write count and queue banner after a browser
+    restart using the selected API origin.
+  - [x] Verify restart/recovery across Chromium, Firefox, and WebKit with an
+    automated Playwright IndexedDB reload test run in GitHub Actions.
 - [ ] Define authenticated sync pull/push, per-device identity, acknowledgments,
   idempotency, domain/field ACL filtering, and schema-change events. The new
   local event log is internal only and is not exposed as a sync API.
+  - [x] Browser record creates send a stable Idempotency-Key; the API stores
+    create replay state in SQLite and returns the same created record for a
+    repeated key and payload. Reuse with a different payload is rejected.
+  - [x] Add `GET /api/v1/sync/pull?cursor=<sequence>&limit=<1-500>&table=<name>`
+    for authenticated, domain-isolated, ACL-filtered change-log reads. Results
+    advance a sequence cursor and include create/update/delete event snapshots.
 - [ ] Define and test deterministic merge/conflict handling for concurrent
   record edits, deletes, table definitions, and field definitions. A copied
   database must be enrolled as a distinct sync node before its events can be
@@ -75,9 +106,12 @@ for current architecture, limitations, and next steps.
 - [ ] Define a typed, metadata-aware query language for natural-language
   filters and aggregates, with query assumptions and permission-filtered
   results returned for verification.
+  - [x] Add structured, metadata-validated REST and MCP record filters with
+    `eq`, `ne`, `contains`, `gt`, `gte`, `lt`, `lte`, and `in` operators.
 - [ ] Run and verify the new native Windows, Linux, macOS, and Android CI build
   jobs. Windows has a local installer build; the other new native jobs have
   not yet been run.
+  - [x] Add post-build artifact integrity checks for every native CI job.
 - [ ] Validate the Android debug APK as a standalone sideloaded app in a
   controlled setting, including installation, data migration, and repeat
   upgrades. Use a stable organization-managed signing identity if recurring
@@ -90,8 +124,12 @@ for current architecture, limitations, and next steps.
   known. Multi-endpoint routing and failover are not implemented.
 - [ ] Add complete incident, change, catalog, CMDB, and workflow processes,
   including data-driven business rules and external callbacks.
+  - [x] Enforce bounded lifecycle state transitions for tasks, incidents,
+    problems, and change requests in both REST and browser-demo updates.
 - [ ] Add reporting, dashboards, time-series metrics, anomaly hooks, and
   operational discovery/monitoring agents.
+  - [x] Show accessible-table, selected-table record, and pending-write counts
+    in the logged-in Overview dashboard.
 - [ ] Expand MCP coverage and add remote MCP transports, provider adapters,
   and integration tests against multiple MCP hosts.
 - [ ] Add a safe natural-language/structured-action bridge for models that
@@ -294,8 +332,8 @@ default is `data/global_eod_incident_system.sqlite3`, and an old
 `data/snowclone.sqlite3` is snapshotted if needed.
 
 The tools include `list_tables`, `create_table`, `get_table_schema`,
-`query_records`, `get_record`, `create_record`, `update_record`, and
-`delete_record`. Resources and prompts are also available. Every operation
+`query_records`, `query_records_typed`, `pull_sync_events`, `get_record`, `create_record`,
+`update_record`, and `delete_record`. Resources and prompts are also available. Every operation
 uses the platform API and the configured user's identity, so table, field,
 record, and domain access controls apply equally to MCP and the desktop.
 The MCP method/tool/resource layer is separate from stdio framing so future
@@ -351,11 +389,12 @@ its `CORS_ALLOWED_ORIGINS` with the Pages site's origin, then open
 
 - Windows: Rust stable/MSVC, Visual Studio C++ Build Tools and Windows SDK,
   plus NSIS.
-- Linux: Rust stable, Node.js 22, and Tauri's WebKitGTK/GTK development
+- Linux: Rust stable, Node.js 22.23.5/npm 10.9.9, and Tauri's WebKitGTK/GTK development
   packages (the CI workflow installs these on Ubuntu 22.04).
-- macOS: Rust stable, Node.js 22, and Xcode Command Line Tools.
+- macOS: Rust stable, Node.js 22.23.5/npm 10.9.9, and Xcode Command Line Tools.
 - Android: JDK 17, Android SDK platform/build tools 35, Android NDK
-  27.2.12479018, Rust's `aarch64-linux-android` target, and Node.js 22.
+  27.2.12479018, Rust's `aarch64-linux-android` target, and Node.js
+  22.23.5/npm 10.9.9.
 
 ### Build locally
 

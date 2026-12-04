@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 mod acl;
 mod admin;
 mod api_error;
@@ -17,7 +19,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware,
     routing::{get, post},
 };
@@ -156,6 +158,7 @@ fn api_router(state: AppState, cors: CorsLayer) -> Router {
     let protected_api = Router::new()
         .route("/auth/me", get(auth::current_user))
         .merge(records::router())
+        .merge(sync::router())
         .nest("/admin", admin::router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -208,7 +211,11 @@ fn api_cors_layer(configured_origins: &str) -> Result<CorsLayer, String> {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("idempotency-key"),
+        ])
         .max_age(Duration::from_secs(3600));
     if origins.is_empty() {
         Ok(cors)

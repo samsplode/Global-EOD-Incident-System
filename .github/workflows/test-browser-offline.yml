@@ -1,0 +1,35 @@
+name: Test browser offline recovery
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-recovery:
+    name: ${{ matrix.browser }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.5"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Install Playwright browser
+        working-directory: desktop
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Test IndexedDB restart recovery
+        working-directory: desktop
+        run: npm run test:browser:offline -- --project=${{ matrix.browser }}

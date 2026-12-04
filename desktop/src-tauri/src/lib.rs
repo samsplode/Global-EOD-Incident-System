@@ -37,6 +37,7 @@ async fn request_api(
     token: Option<String>,
     body: Option<String>,
     content_type: Option<String>,
+    idempotency_key: Option<String>,
 ) -> Result<ApiResponse, String> {
     if !path.starts_with("/api/v1/")
         || path.contains("..")
@@ -69,6 +70,19 @@ async fn request_api(
     let mut request = api_client()?.request(method, url);
     if let Some(token) = token {
         request = request.bearer_auth(token);
+    }
+    if let Some(idempotency_key) = idempotency_key {
+        if idempotency_key.len() > 128
+            || !idempotency_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(
+                "Idempotency-Key must contain 1 to 128 ASCII letters, digits, '-' or '_'"
+                    .to_owned(),
+            );
+        }
+        request = request.header("Idempotency-Key", idempotency_key);
     }
     if let Some(body) = body {
         request = request.body(body);

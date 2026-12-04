@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use chrono::{DateTime, NaiveDate, Utc};
@@ -33,6 +33,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/tables", get(list_tables))
         .route("/tables/{table}/schema", get(get_table_schema))
+        .route("/tables/{table}/records/query", post(query_records))
         .route(
             "/tables/{table}/records",
             get(list_records).post(create_record),
@@ -46,7 +47,7 @@ pub fn router() -> Router<AppState> {
 }
 
 #[derive(Clone, Debug)]
-struct FieldDef {
+pub(crate) struct FieldDef {
     sys_id: Uuid,
     name: String,
     label: String,
@@ -103,7 +104,7 @@ struct TableSchema {
     can_delete: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RecordView {
     sys_id: Uuid,
     data: Value,
@@ -126,6 +127,29 @@ struct ListQuery {
     offset: Option<u32>,
     sort_by: Option<String>,
     sort_direction: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TypedRecordFilter {
+    field: String,
+    operator: String,
+    value: Value,
+}
+
+#[derive(Deserialize)]
+struct TypedRecordQuery {
+    filters: Option<Vec<TypedRecordFilter>>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct TypedRecordQueryResponse {
+    assumptions: Vec<String>,
+    filters_applied: usize,
+    matched_count: usize,
+    records: Vec<RecordView>,
+    next_offset: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -402,6 +426,173 @@ async fn fetch_record_page(
     })
 }
 
+async fn query_records(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<AuthUser>,
+    Path(table): Path<String>,
+    Json(query): Json<TypedRecordQuery>,
+) -> Result<Json<TypedRecordQueryResponse>, ApiError> {
+    get_table_row(&state.db, &table).await?;
+    let fields = get_field_defs(&state.db, &table).await?;
+    let table_policy = load_policy(&state.db, &table, "read", None).await?;
+    if !is_platform_admin(&user) && !table_policy.has_applicable_allow(&user) {
+        return Err(ApiError::forbidden());
+    }
+    let field_policies = load_field_policies(&state.db, &table, "read", &fields).await?;
+
+    let mut assumptions = vec![
+        "Filters are combined with AND semantics.".to_owned(),
+        "String values are exact except for contains, which is case-sensitive.".to_owned(),
+        "Only table, record, domain, and field-readable data is returned.".to_owned(),
+    ];
+    let filters = query.filters.unwrap_or_default();
+    if filters.len() > 32 {
+        return Err(ApiError::bad_request(
+            "A typed query supports at most 32 filters",
+        ));
+    }
+
+    let mut validated_filters = Vec::with_capacity(filters.len());
+    for filter in filters {
+        let field = fields
+            .get(&filter.field)
+            .ok_or_else(|| ApiError::bad_request(format!("Unknown field '{}'", filter.field)))?;
+        if !is_platform_admin(&user)
+            && !can_read_field(
+                &table_policy,
+                field_policies.get(&field.name),
+                &user,
+                &Value::Null,
+            )
+        {
+            return Err(ApiError::forbidden());
+        }
+        if !matches!(
+            filter.operator.as_str(),
+            "eq" | "ne" | "contains" | "gt" | "gte" | "lt" | "lte" | "in"
+        ) {
+            return Err(ApiError::bad_request(format!(
+                "Unsupported query operator '{}'",
+                filter.operator
+            )));
+        }
+        if matches!(filter.operator.as_str(), "contains") && field.field_type != "string" {
+            return Err(ApiError::bad_request(
+                "The contains operator requires a string field",
+            ));
+        }
+        if matches!(filter.operator.as_str(), "in") {
+            let values = filter
+                .value
+                .as_array()
+                .ok_or_else(|| ApiError::bad_request("The in operator requires an array"))?;
+            for value in values {
+                validate_field_value(&state.db, field, value, user.domain_id).await?;
+            }
+        } else {
+            validate_field_value(&state.db, field, &filter.value, user.domain_id).await?;
+        }
+        validated_filters.push(filter);
+    }
+
+    let limit = query.limit.unwrap_or(100).clamp(1, 100) as usize;
+    let offset = query.offset.unwrap_or_default().min(100_000) as usize;
+    let rows = sqlx::query(
+        "SELECT sys_id, data, sys_created_on, sys_created_by, sys_updated_on,
+                sys_updated_by, sys_mod_count
+         FROM sys_record
+         WHERE table_name = $1 AND domain_id = $2
+         ORDER BY sys_created_on DESC, sys_id
+         LIMIT 100000",
+    )
+    .bind(&table)
+    .bind(user.domain_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut matched = Vec::new();
+    for row in rows {
+        let record = record_from_row(row)?;
+        if !table_policy.allows(&user, &record.data) {
+            continue;
+        }
+        if validated_filters
+            .iter()
+            .all(|filter| typed_filter_matches(&record.data, filter))
+        {
+            matched.push(redact_record(record, &table_policy, &field_policies, &user));
+        }
+    }
+
+    let matched_count = matched.len();
+    let page = matched
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
+    let next_offset = if offset.saturating_add(page.len()) < matched_count {
+        Some((offset.saturating_add(page.len())).min(100_000) as u32)
+    } else {
+        None
+    };
+    assumptions.push(format!(
+        "Matched {} ACL-visible record(s); returned up to {} record(s).",
+        matched_count, limit
+    ));
+
+    Ok(Json(TypedRecordQueryResponse {
+        assumptions,
+        filters_applied: validated_filters.len(),
+        matched_count,
+        records: page,
+        next_offset,
+    }))
+}
+
+fn typed_filter_matches(record: &Value, filter: &TypedRecordFilter) -> bool {
+    let Some(actual) = record
+        .get("data")
+        .and_then(|data| data.get(&filter.field))
+        .or_else(|| record.get(&filter.field))
+    else {
+        return false;
+    };
+    match filter.operator.as_str() {
+        "eq" => actual == &filter.value,
+        "ne" => actual != &filter.value,
+        "contains" => actual
+            .as_str()
+            .zip(filter.value.as_str())
+            .is_some_and(|(actual, expected)| actual.contains(expected)),
+        "gt" => compare_values(actual, &filter.value)
+            .is_some_and(|ordering| ordering == std::cmp::Ordering::Greater),
+        "gte" => compare_values(actual, &filter.value)
+            .is_some_and(|ordering| ordering != std::cmp::Ordering::Less),
+        "lt" => compare_values(actual, &filter.value)
+            .is_some_and(|ordering| ordering == std::cmp::Ordering::Less),
+        "lte" => compare_values(actual, &filter.value)
+            .is_some_and(|ordering| ordering != std::cmp::Ordering::Greater),
+        "in" => filter
+            .value
+            .as_array()
+            .is_some_and(|values| values.iter().any(|value| actual == value)),
+        _ => false,
+    }
+}
+
+fn compare_values(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+    if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
+        return Some(left.cmp(&right));
+    }
+    if let (Some(left), Some(right)) = (left.as_f64(), right.as_f64()) {
+        return left.partial_cmp(&right);
+    }
+    if let (Some(left), Some(right)) = (left.as_str(), right.as_str()) {
+        return Some(left.cmp(right));
+    }
+    None
+}
+
 async fn get_record(
     State(state): State<AppState>,
     axum::Extension(user): axum::Extension<AuthUser>,
@@ -426,6 +617,7 @@ async fn create_record(
     State(state): State<AppState>,
     axum::Extension(user): axum::Extension<AuthUser>,
     Path(table): Path<String>,
+    headers: HeaderMap,
     Json(input): Json<Value>,
 ) -> Result<(StatusCode, Json<RecordView>), ApiError> {
     get_table_row(&state.db, &table).await?;
@@ -448,9 +640,85 @@ async fn create_record(
     .await?;
     validate_record(&state.db, &data, &fields, user.domain_id).await?;
 
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let request_hash = serde_json::to_string(&data)
+        .map_err(|_| ApiError::bad_request("Record payload could not be encoded"))?;
+
+    if let Some(key) = idempotency_key.as_deref() {
+        if key.len() > 128
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(ApiError::bad_request(
+                "Idempotency-Key must contain 1 to 128 ASCII letters, digits, '-' or '_'",
+            ));
+        }
+        let existing: Option<(String, Uuid)> = sqlx::query_as(
+            "SELECT request_hash, record_id FROM sys_create_idempotency
+             WHERE domain_id = $1 AND user_id = $2 AND table_name = $3
+               AND idempotency_key = $4",
+        )
+        .bind(user.domain_id)
+        .bind(user.user_id)
+        .bind(&table)
+        .bind(key)
+        .fetch_optional(&state.db)
+        .await?;
+        if let Some((saved_hash, record_id)) = existing {
+            if saved_hash != request_hash {
+                return Err(ApiError::conflict(
+                    "The idempotency key was already used with a different payload",
+                ));
+            }
+            let row = fetch_record(&state.db, &table, record_id, user.domain_id).await?;
+            let record = record_from_row(row)?;
+            let read_policy = load_policy(&state.db, &table, "read", None).await?;
+            let read_field_policies =
+                load_field_policies(&state.db, &table, "read", &fields).await?;
+            return Ok((
+                StatusCode::CREATED,
+                Json(redact_record(
+                    record,
+                    &read_policy,
+                    &read_field_policies,
+                    &user,
+                )),
+            ));
+        }
+    }
+
     let mut tx = state.db.begin().await?;
     let record = insert_record(&mut tx, &table, user.domain_id, user.user_id, data).await?;
     audit_record(&mut tx, &table, &record, "insert", None).await?;
+    if let Some(key) = idempotency_key.as_deref() {
+        sqlx::query(
+            "INSERT INTO sys_create_idempotency
+             (domain_id, user_id, table_name, idempotency_key, request_hash, record_id)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(user.domain_id)
+        .bind(user.user_id)
+        .bind(&table)
+        .bind(key)
+        .bind(request_hash)
+        .bind(record.sys_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            if let sqlx::Error::Database(database_error) = &error {
+                if database_error.is_unique_violation() {
+                    return ApiError::conflict("The idempotency key was already used");
+                }
+            }
+            ApiError::from(error)
+        })?;
+    }
     tx.commit().await?;
 
     let read_policy = load_policy(&state.db, &table, "read", None).await?;
@@ -466,10 +734,74 @@ async fn create_record(
     ))
 }
 
+fn validate_idempotency_key(key: &str) -> Result<(), ApiError> {
+    if key.len() > 128
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(ApiError::bad_request(
+            "Idempotency-Key must contain 1 to 128 ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    Ok(())
+}
+
+fn idempotency_insert_error(error: sqlx::Error) -> ApiError {
+    if let sqlx::Error::Database(database_error) = &error {
+        if database_error.is_unique_violation() {
+            return ApiError::conflict("The idempotency key was already used");
+        }
+    }
+    ApiError::from(error)
+}
+
+fn validate_lifecycle_state_transition(
+    table: &str,
+    old_data: &Value,
+    new_data: &Value,
+) -> Result<(), ApiError> {
+    if !matches!(table, "task" | "incident" | "problem" | "change_request") {
+        return Ok(());
+    }
+    let old_state = old_data.get("state").and_then(Value::as_str);
+    let new_state = new_data.get("state").and_then(Value::as_str);
+    let Some(new_state) = new_state else {
+        return Ok(());
+    };
+    let Some(old_state) = old_state else {
+        if new_state == "new" {
+            return Ok(());
+        }
+        return Err(ApiError::conflict(format!(
+            "A new lifecycle record must start in 'new'; received '{new_state}'"
+        )));
+    };
+    if old_state == new_state {
+        return Ok(());
+    }
+    let allowed = match old_state {
+        "new" => matches!(new_state, "in_progress" | "on_hold" | "resolved" | "closed"),
+        "in_progress" => matches!(new_state, "on_hold" | "resolved" | "closed"),
+        "on_hold" => matches!(new_state, "in_progress" | "resolved" | "closed"),
+        "resolved" => matches!(new_state, "in_progress" | "closed"),
+        "closed" => false,
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(ApiError::conflict(format!(
+            "Invalid lifecycle state transition from '{old_state}' to '{new_state}'"
+        )))
+    }
+}
+
 async fn update_record(
     State(state): State<AppState>,
     axum::Extension(user): axum::Extension<AuthUser>,
     Path((table, record_id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
     Json(patch): Json<Value>,
 ) -> Result<Json<RecordView>, ApiError> {
     get_table_row(&state.db, &table).await?;
@@ -479,6 +811,42 @@ async fn update_record(
         return Err(ApiError::bad_request(
             "Update body must contain at least one field",
         ));
+    }
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(key) = idempotency_key.as_deref() {
+        validate_idempotency_key(key)?;
+    }
+    let request_hash = serde_json::to_string(&patch)
+        .map_err(|_| ApiError::bad_request("Update payload could not be encoded"))?;
+    if let Some(key) = idempotency_key.as_deref() {
+        let existing: Option<(String, i32, Option<SqlJson<RecordView>>)> = sqlx::query_as(
+            "SELECT request_hash, result_status, result_record
+             FROM sys_mutation_idempotency
+             WHERE domain_id = $1 AND user_id = $2 AND table_name = $3
+               AND record_id = $4 AND operation = 'update' AND idempotency_key = $5",
+        )
+        .bind(user.domain_id)
+        .bind(user.user_id)
+        .bind(&table)
+        .bind(record_id)
+        .bind(key)
+        .fetch_optional(&state.db)
+        .await?;
+        if let Some((saved_hash, _status, result_record)) = existing {
+            if saved_hash != request_hash {
+                return Err(ApiError::conflict(
+                    "The idempotency key was already used with a different payload",
+                ));
+            }
+            if let Some(record) = result_record {
+                return Ok(Json(record.0));
+            }
+        }
     }
     let mut tx = state.db.begin().await?;
     let old_row = sqlx::query(
@@ -502,6 +870,7 @@ async fn update_record(
     {
         data[key] = value.clone();
     }
+    validate_lifecycle_state_transition(&table, &old_record.data, &data)?;
 
     let table_policy = load_policy(&state.db, &table, "update", None).await?;
     ensure_access(&table_policy, &user, &data)?;
@@ -545,6 +914,24 @@ async fn update_record(
     )
     .await?;
     audit_record(&mut tx, &table, &record, "update", Some(old_record.data)).await?;
+    if let Some(key) = idempotency_key.as_deref() {
+        sqlx::query(
+            "INSERT INTO sys_mutation_idempotency
+             (domain_id, user_id, table_name, record_id, operation, idempotency_key,
+              request_hash, result_status, result_record)
+             VALUES ($1, $2, $3, $4, 'update', $5, $6, 200, $7)",
+        )
+        .bind(user.domain_id)
+        .bind(user.user_id)
+        .bind(&table)
+        .bind(record_id)
+        .bind(key)
+        .bind(request_hash)
+        .bind(SqlJson(record.clone()))
+        .execute(&mut *tx)
+        .await
+        .map_err(idempotency_insert_error)?;
+    }
     tx.commit().await?;
 
     let read_policy = load_policy(&state.db, &table, "read", None).await?;
@@ -561,8 +948,34 @@ async fn delete_record(
     State(state): State<AppState>,
     axum::Extension(user): axum::Extension<AuthUser>,
     Path((table, record_id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     get_table_row(&state.db, &table).await?;
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(key) = idempotency_key.as_deref() {
+        validate_idempotency_key(key)?;
+        let existing: Option<(String, i32)> = sqlx::query_as(
+            "SELECT request_hash, result_status
+             FROM sys_mutation_idempotency
+             WHERE domain_id = $1 AND user_id = $2 AND table_name = $3
+               AND record_id = $4 AND operation = 'delete' AND idempotency_key = $5",
+        )
+        .bind(user.domain_id)
+        .bind(user.user_id)
+        .bind(&table)
+        .bind(record_id)
+        .bind(key)
+        .fetch_optional(&state.db)
+        .await?;
+        if existing.is_some() {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+    }
     let mut tx = state.db.begin().await?;
     let row = sqlx::query(
         "SELECT sys_id, data, sys_created_on, sys_created_by, sys_updated_on,
@@ -608,6 +1021,22 @@ async fn delete_record(
         .bind(record_id)
         .execute(&mut *tx)
         .await?;
+    if let Some(key) = idempotency_key.as_deref() {
+        sqlx::query(
+            "INSERT INTO sys_mutation_idempotency
+             (domain_id, user_id, table_name, record_id, operation, idempotency_key,
+              request_hash, result_status, result_record)
+             VALUES ($1, $2, $3, $4, 'delete', $5, 'delete', 204, NULL)",
+        )
+        .bind(user.domain_id)
+        .bind(user.user_id)
+        .bind(&table)
+        .bind(record_id)
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .map_err(idempotency_insert_error)?;
+    }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -749,7 +1178,7 @@ async fn get_table_row(db: &SqlitePool, table: &str) -> Result<SqliteRow, ApiErr
     .ok_or_else(ApiError::not_found)
 }
 
-async fn get_field_defs(
+pub(crate) async fn get_field_defs(
     db: &SqlitePool,
     table: &str,
 ) -> Result<BTreeMap<String, FieldDef>, ApiError> {
@@ -793,7 +1222,7 @@ async fn get_field_defs(
     Ok(fields)
 }
 
-async fn load_field_policies(
+pub(crate) async fn load_field_policies(
     db: &SqlitePool,
     table: &str,
     operation: &str,
@@ -1159,6 +1588,29 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_state_transitions_reject_closed_and_illegal_moves() {
+        let old = serde_json::json!({"state": "new"});
+        let in_progress = serde_json::json!({"state": "in_progress"});
+        assert!(validate_lifecycle_state_transition("incident", &old, &in_progress).is_ok());
+        assert!(
+            validate_lifecycle_state_transition(
+                "incident",
+                &serde_json::json!({"state": "closed"}),
+                &in_progress,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_lifecycle_state_transition(
+                "change_request",
+                &serde_json::json!({"state": "resolved"}),
+                &serde_json::json!({"state": "on_hold"}),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn csv_values_are_typed_and_invalid_values_rejected() {
         let priority = field("priority", "integer");
         let active = field("active", "boolean");
@@ -1239,6 +1691,51 @@ mod tests {
             role_names: HashSet::from(["platform_admin".to_owned()]),
             group_ids: HashSet::new(),
         };
+        let state = crate::state::AppState::new(
+            db.clone(),
+            "test-jwt-secret-with-at-least-32-bytes".to_owned(),
+        );
+        let mut idempotency_headers = axum::http::HeaderMap::new();
+        idempotency_headers.insert(
+            "idempotency-key",
+            axum::http::HeaderValue::from_static("create-test-key"),
+        );
+        let payload = serde_json::json!({"name": "idempotent-api-node", "ci_class": "server"});
+        let (first_status, first) = create_record(
+            State(state.clone()),
+            axum::Extension(user.clone()),
+            Path("cmdb_ci".to_owned()),
+            idempotency_headers.clone(),
+            Json(payload.clone()),
+        )
+        .await
+        .unwrap();
+        let (second_status, second) = create_record(
+            State(state.clone()),
+            axum::Extension(user.clone()),
+            Path("cmdb_ci".to_owned()),
+            idempotency_headers.clone(),
+            Json(payload),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first_status, StatusCode::CREATED);
+        assert_eq!(second_status, StatusCode::CREATED);
+        assert_eq!(first.sys_id, second.sys_id);
+
+        let mismatch = create_record(
+            State(state),
+            axum::Extension(user.clone()),
+            Path("cmdb_ci".to_owned()),
+            idempotency_headers,
+            Json(serde_json::json!({"name": "different-payload", "ci_class": "server"})),
+        )
+        .await;
+        assert!(matches!(
+            mismatch,
+            Err(error) if error.status == StatusCode::CONFLICT
+        ));
+
         let data = serde_json::json!({"name": "api-node", "ci_class": "server"});
         let mut tx = db.begin().await.unwrap();
         let record = insert_record(&mut tx, "cmdb_ci", domain_id, actor_id, data.clone())
@@ -1249,6 +1746,11 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
 
+        let mut update_headers = axum::http::HeaderMap::new();
+        update_headers.insert(
+            "idempotency-key",
+            axum::http::HeaderValue::from_static("update-test-key"),
+        );
         let updated = update_record(
             State(crate::state::AppState::new(
                 db.clone(),
@@ -1256,6 +1758,7 @@ mod tests {
             )),
             axum::Extension(user.clone()),
             Path(("cmdb_ci".to_owned(), record.sys_id)),
+            update_headers.clone(),
             Json(serde_json::json!({"name": "api-node-updated"})),
         )
         .await
@@ -1264,17 +1767,50 @@ mod tests {
         assert_eq!(updated.sys_mod_count, 1);
         assert_eq!(updated.data["name"], "api-node-updated");
 
+        let replayed_update = update_record(
+            State(crate::state::AppState::new(
+                db.clone(),
+                "test-jwt-secret-with-at-least-32-bytes".to_owned(),
+            )),
+            axum::Extension(user.clone()),
+            Path(("cmdb_ci".to_owned(), record.sys_id)),
+            update_headers.clone(),
+            Json(serde_json::json!({"name": "api-node-updated"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(replayed_update.sys_mod_count, 1);
+
+        let mut delete_headers = axum::http::HeaderMap::new();
+        delete_headers.insert(
+            "idempotency-key",
+            axum::http::HeaderValue::from_static("delete-test-key"),
+        );
         let delete_status = delete_record(
+            State(crate::state::AppState::new(
+                db.clone(),
+                "test-jwt-secret-with-at-least-32-bytes".to_owned(),
+            )),
+            axum::Extension(user.clone()),
+            Path(("cmdb_ci".to_owned(), record.sys_id)),
+            delete_headers.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(delete_status, StatusCode::NO_CONTENT);
+        let replayed_delete = delete_record(
             State(crate::state::AppState::new(
                 db.clone(),
                 "test-jwt-secret-with-at-least-32-bytes".to_owned(),
             )),
             axum::Extension(user),
             Path(("cmdb_ci".to_owned(), record.sys_id)),
+            delete_headers,
         )
         .await
         .unwrap();
-        assert_eq!(delete_status, StatusCode::NO_CONTENT);
+        assert_eq!(replayed_delete, StatusCode::NO_CONTENT);
         let remaining_records: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM sys_record WHERE sys_id = $1")
                 .bind(record.sys_id)

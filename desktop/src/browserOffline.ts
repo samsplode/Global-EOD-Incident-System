@@ -14,13 +14,16 @@ export type PendingMutation = {
   id: string;
   endpoint: string;
   userId: string;
-  method: "POST" | "PATCH";
+  method: "POST" | "PATCH" | "DELETE";
   path: string;
   body: string;
   contentType: string;
   createdAt: number;
   localRecord: PendingRecordView | null;
   lastError: string | null;
+  attemptCount?: number;
+  lastAttemptAt?: number | null;
+  nextAttemptAt?: number | null;
 };
 
 type CachedResponse = {
@@ -154,6 +157,19 @@ export async function listPendingMutations(
   return mutations.sort((left, right) => left.createdAt - right.createdAt);
 }
 
+export async function countPendingMutationsForEndpoint(endpoint: string): Promise<number> {
+  const database = await openDatabase();
+  const transaction = database.transaction(MUTATION_STORE, "readonly");
+  const completed = transactionComplete(transaction);
+  const request = transaction.objectStore(MUTATION_STORE).getAll();
+  const mutationsResult = new Promise<PendingMutation[]>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result as PendingMutation[]);
+    request.onerror = () => reject(request.error ?? new Error("Could not read the pending offline writes."));
+  });
+  const [mutations] = await Promise.all([mutationsResult, completed]);
+  return mutations.filter((mutation) => mutation.endpoint === endpoint).length;
+}
+
 export async function removePendingMutation(id: string): Promise<void> {
   const database = await openDatabase();
   const transaction = database.transaction(MUTATION_STORE, "readwrite");
@@ -170,7 +186,18 @@ export async function updatePendingMutationError(id: string, error: string): Pro
   const request = store.get(id);
   request.onsuccess = () => {
     const mutation = request.result as PendingMutation | undefined;
-    if (mutation) store.put({ ...mutation, lastError: error });
+    if (mutation) {
+      const attemptCount = (mutation.attemptCount ?? 0) + 1;
+      const delayMilliseconds = Math.min(30_000 * (2 ** Math.min(attemptCount - 1, 4)), 480_000);
+      const now = Date.now();
+      store.put({
+        ...mutation,
+        lastError: error,
+        attemptCount,
+        lastAttemptAt: now,
+        nextAttemptAt: now + delayMilliseconds,
+      });
+    }
   };
   request.onerror = () => transaction.abort();
   await completed;

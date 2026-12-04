@@ -4,6 +4,7 @@ import explodexLogo from "./assets/explodex.svg";
 import {
   addPendingMutation,
   cacheResponse,
+  countPendingMutationsForEndpoint,
   listPendingMutations,
   readCachedResponse,
   removePendingMutation,
@@ -11,6 +12,7 @@ import {
   type PendingMutation,
   type PendingRecordView,
 } from "./browserOffline";
+import { browserDemoHealth, browserDemoRequest } from "./browserDemo";
 import { getSampleCsv } from "./sampleData";
 import "./App.css";
 
@@ -142,6 +144,7 @@ type ImportResult = { imported: number; sys_ids: string[] };
 type Page = "overview" | "data" | "access";
 
 const DEFAULT_API_URL = "http://127.0.0.1:8080";
+const DEMO_API_URL = "demo://indexeddb";
 const RECORDS_PER_PAGE = 100;
 const RECORDS_VIEWPORT_HEIGHT = 430;
 const RECORDS_HEADER_HEIGHT = 32;
@@ -160,7 +163,11 @@ async function apiRequest<T>(
   query?: string,
   cacheScope?: string,
   onCacheFallback?: () => void,
+  idempotencyKey?: string,
 ): Promise<T | undefined> {
+  if (apiUrl === DEMO_API_URL) {
+    return browserDemoRequest<T>(method, path, body, query);
+  }
   const cachePath = query ? `${path}?${query}` : path;
   if (isTauri()) {
     const response = await invoke<ApiResponse>("request_api", {
@@ -171,6 +178,7 @@ async function apiRequest<T>(
       token: token ?? null,
       body: body ?? null,
       contentType: contentType ?? null,
+      idempotencyKey: idempotencyKey ?? null,
     });
     return parseApiResponse<T>(response.status, response.body);
   }
@@ -179,6 +187,7 @@ async function apiRequest<T>(
   const headers = new Headers();
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (body !== undefined) headers.set("Content-Type", contentType ?? "application/json");
+  if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
   let response: Response;
   try {
     response = await fetch(url, {
@@ -214,7 +223,7 @@ function parseApiResponse<T>(status: number, body: string): T | undefined {
     } catch {
       if (body) message = body;
     }
-    throw new Error(message);
+    throw new ApiHttpError(status, message);
   }
   if (!body) return undefined;
   return JSON.parse(body) as T;
@@ -224,6 +233,16 @@ class ApiNetworkError extends Error {
   constructor() {
     super("Could not reach the API. Check the connection and API endpoint.");
     this.name = "ApiNetworkError";
+  }
+}
+
+class ApiHttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiHttpError";
   }
 }
 
@@ -281,6 +300,7 @@ async function readOfflineResponse<T>(
 }
 
 async function checkApiHealth(apiUrl: string): Promise<ApiHealth> {
+  if (apiUrl === DEMO_API_URL) return browserDemoHealth();
   if (isTauri()) return invoke<ApiHealth>("check_api", { apiUrl });
   let response: Response;
   try {
@@ -319,6 +339,11 @@ function applyPendingRecordChanges(
   const collectionPath = `/api/v1/tables/${encodeURIComponent(tableName)}/records`;
   let visibleRecords = [...records];
   for (const mutation of mutations) {
+    if (mutation.method === "DELETE" && mutation.path.startsWith(`${collectionPath}/`)) {
+      const recordId = decodeURIComponent(mutation.path.slice(collectionPath.length + 1));
+      visibleRecords = visibleRecords.filter((record) => record.sys_id !== recordId);
+      continue;
+    }
     if (mutation.path === collectionPath && mutation.method === "POST" && mutation.localRecord) {
       if (!visibleRecords.some((record) => record.sys_id === mutation.localRecord?.sys_id)) {
         visibleRecords.unshift(mutation.localRecord);
@@ -381,7 +406,7 @@ function App() {
   const [health, setHealth] = useState<ApiHealth | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<ApiUser | null>(null);
-  const [page, setPage] = useState<Page>("data");
+  const [page, setPage] = useState<Page>(isTauri() ? "data" : "overview");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [theme, setTheme] = useState<Theme>("light");
@@ -436,6 +461,7 @@ function App() {
     condition: "{}",
   });
   const replayingWrites = useRef(false);
+  const endpointSelectionChanged = useRef(false);
   const tableSearchTerm = tableSearch.trim().toLowerCase().replace(/\.list$/, "");
   const tableSuggestions = tables
     .filter((table) =>
@@ -481,14 +507,24 @@ function App() {
             setError(`Could not load the saved API endpoint: ${messageFrom(reason)}`);
           }
           const useSavedCustomEndpoint = savedApiMode === "custom" && Boolean(savedApiUrl);
-          const selectedApiUrl = useSavedCustomEndpoint ? savedApiUrl : window.location.origin;
+          const selectedApiUrl = savedApiMode === "demo"
+            ? DEMO_API_URL
+            : useSavedCustomEndpoint ? savedApiUrl : window.location.origin;
+          if (endpointSelectionChanged.current) return;
           setCustomApiUrl(useSavedCustomEndpoint ? savedApiUrl : "");
           setApiUrl(selectedApiUrl);
           setIsLocalEmbedded(false);
           setSetupRequired(false);
+          setPage("overview");
+          try {
+            const queuedCount = await countPendingMutationsForEndpoint(selectedApiUrl);
+            if (active && !endpointSelectionChanged.current) setPendingWriteCount(queuedCount);
+          } catch (reason) {
+            if (active) setError(`Could not restore saved offline writes: ${messageFrom(reason)}`);
+          }
           try {
             const endpointHealth = await checkApiHealth(selectedApiUrl);
-            if (active) setHealth(endpointHealth);
+            if (active && !endpointSelectionChanged.current) setHealth(endpointHealth);
           } catch (reason) {
             if (active) setError(messageFrom(reason));
           }
@@ -509,14 +545,15 @@ function App() {
         const useEmbeddedApi = savedApiMode === "local"
           || (savedApiMode !== "custom" && (!savedApiUrl || savedApiUrl === embeddedApiUrl));
         const selectedApiUrl = useEmbeddedApi ? embeddedApiUrl : savedApiUrl;
+        if (endpointSelectionChanged.current) return;
         setCustomApiUrl(useEmbeddedApi ? "" : savedApiUrl);
         setApiUrl(selectedApiUrl);
         setIsLocalEmbedded(useEmbeddedApi);
         setSetupRequired(useEmbeddedApi ? await invoke<boolean>("needs_admin_setup") : false);
         const endpointHealth = await checkApiHealth(selectedApiUrl);
-        if (active) setHealth(endpointHealth);
+        if (active && !endpointSelectionChanged.current) setHealth(endpointHealth);
       } catch (reason) {
-        if (active) {
+        if (active && !endpointSelectionChanged.current) {
           setIsLocalEmbedded(false);
           setSetupRequired(false);
           setError(`Could not initialize the embedded workspace: ${messageFrom(reason)}`);
@@ -542,7 +579,6 @@ function App() {
     setSchema(null);
     setRecords([]);
     setPendingWriteCount(0);
-    setPendingWriteCount(0);
     setRecordSort(null);
     setNextRecordOffset(null);
     setPage("overview");
@@ -552,6 +588,7 @@ function App() {
   }
 
   async function selectEndpointMode(useEmbeddedApi: boolean) {
+    endpointSelectionChanged.current = true;
     clearEndpointSession();
     setHealth(null);
     setIsLocalEmbedded(useEmbeddedApi);
@@ -565,6 +602,9 @@ function App() {
     }
     if (!useEmbeddedApi) {
       setApiUrl(customApiUrl);
+      if (!isTauri()) {
+        void restorePendingWriteCount(customApiUrl);
+      }
       setSetupRequired(false);
       return;
     }
@@ -584,10 +624,14 @@ function App() {
   }
 
   function updateCustomApiUrl(value: string) {
+    endpointSelectionChanged.current = true;
     clearEndpointSession();
     setHealth(null);
     setCustomApiUrl(value);
     setApiUrl(value);
+    if (!isTauri() && value.trim()) {
+      void restorePendingWriteCount(value.trim());
+    }
     try {
       window.localStorage.setItem("global-eod-incident-system.api-mode", "custom");
       if (value.trim()) {
@@ -622,9 +666,10 @@ function App() {
     authToken: string,
     preferredTable?: string,
     cacheScope = currentUser?.sys_id,
+    apiEndpoint = apiUrl,
   ): Promise<string | undefined> {
     const result = await apiRequest<TableView[]>(
-      apiUrl,
+      apiEndpoint,
       "GET",
       "/api/v1/tables",
       authToken,
@@ -640,7 +685,7 @@ function App() {
       ?? availableTables.find((table) => table.can_read || table.can_create);
     if (first) {
       setRecordSort(null);
-      await selectTable(first.name, authToken, availableTables, 0, true, null, cacheScope);
+      await selectTable(first.name, authToken, availableTables, 0, true, null, cacheScope, apiEndpoint);
     }
     return first?.name;
   }
@@ -653,6 +698,7 @@ function App() {
     resetPagination = true,
     sort: RecordSort = recordSort,
     cacheScope = currentUser?.sys_id,
+    apiEndpoint = apiUrl,
   ) {
     setSelectedTable(tableName);
     setTableSearch(`${tableName}.list`);
@@ -681,7 +727,7 @@ function App() {
       }
       const [tableSchema, tableRecords] = await Promise.all([
         apiRequest<TableSchema>(
-          apiUrl,
+          apiEndpoint,
           "GET",
           `/api/v1/tables/${tableName}/schema`,
           authToken,
@@ -693,7 +739,7 @@ function App() {
         ),
         selected?.can_read
           ? apiRequest<RecordPage>(
-              apiUrl,
+              apiEndpoint,
               "GET",
               `/api/v1/tables/${tableName}/records/page`,
               authToken,
@@ -708,7 +754,7 @@ function App() {
       setSchema(tableSchema ?? null);
       const currentRecords = tableRecords?.records ?? [];
       const pendingMutations = !isTauri() && cacheScope
-        ? await listPendingMutations(apiUrl, cacheScope)
+        ? await listPendingMutations(apiEndpoint, cacheScope)
         : [];
       setRecords(applyPendingRecordChanges(currentRecords, pendingMutations, tableName));
       setNextRecordOffset(tableRecords?.next_offset ?? null);
@@ -825,11 +871,51 @@ function App() {
       const firstTable = await loadTables(result.access_token, undefined, result.user.sys_id);
       setPage("data");
       setNotice(`Signed in as ${result.user.display_name}.`);
-      await replayPendingWrites(result.access_token, result.user.sys_id, firstTable);
+      await replayPendingWrites(result.access_token, result.user.sys_id, firstTable, true);
     } catch (reason) {
       setToken(null);
       setCurrentUser(null);
       setError(messageFrom(reason));
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
+  async function startDemo() {
+    endpointSelectionChanged.current = true;
+    clearEndpointSession();
+    setApiUrl(DEMO_API_URL);
+    setIsLocalEmbedded(false);
+    setSetupRequired(false);
+    setHealth(browserDemoHealth());
+    setPage("data");
+    setError(null);
+    setNotice(null);
+    setIsBusy(true);
+    try {
+      window.localStorage.setItem("global-eod-incident-system.api-mode", "demo");
+      window.localStorage.removeItem("global-eod-incident-system.api-url");
+      const result = await apiRequest<LoginResponse>(
+        DEMO_API_URL,
+        "POST",
+        "/api/v1/auth/login",
+        undefined,
+        JSON.stringify({ username: "demo", password: "" }),
+      );
+      if (!result) throw new Error("The browser demo did not return an administrator session.");
+      setToken(result.access_token);
+      setCurrentUser({
+        sys_id: result.user.sys_id,
+        display_name: result.user.display_name,
+        roles: ["platform_admin"],
+      });
+      await loadTables(result.access_token, undefined, result.user.sys_id, DEMO_API_URL);
+      setPage("data");
+      setNotice("Demo workspace ready. Changes are saved only in this browser.");
+    } catch (reason) {
+      setError(messageFrom(reason));
+      setToken(null);
+      setCurrentUser(null);
     } finally {
       setIsBusy(false);
     }
@@ -1049,8 +1135,9 @@ function App() {
       }
       const path = `/api/v1/tables/${encodeURIComponent(schema.name)}/records`;
       const body = JSON.stringify(data);
+      const idempotencyKey = crypto.randomUUID();
       try {
-        await apiRequest(apiUrl, "POST", path, token, body);
+        await apiRequest(apiUrl, "POST", path, token, body, undefined, undefined, undefined, undefined, idempotencyKey);
       } catch (reason) {
         if (isTauri() || !(reason instanceof ApiNetworkError) || !currentUser) throw reason;
         const now = new Date().toISOString();
@@ -1065,7 +1152,7 @@ function App() {
           is_pending: true,
           is_local_only: true,
         };
-        await queueRecordMutation("POST", path, body, localRecord);
+        await queueRecordMutation("POST", path, body, localRecord, idempotencyKey);
         setRecords((visibleRecords) => [localRecord, ...visibleRecords].slice(0, RECORDS_PER_PAGE));
         setFormValues({});
         setNotice("Record saved on this browser and queued to sync when the API is reachable.");
@@ -1156,11 +1243,12 @@ function App() {
     try {
       const path = `/api/v1/tables/${encodeURIComponent(tableName)}/records/${encodeURIComponent(recordId)}`;
       const body = JSON.stringify(patch);
+      const idempotencyKey = crypto.randomUUID();
       try {
-        await apiRequest(apiUrl, "PATCH", path, token, body);
+        await apiRequest(apiUrl, "PATCH", path, token, body, undefined, undefined, undefined, undefined, idempotencyKey);
       } catch (reason) {
         if (isTauri() || !(reason instanceof ApiNetworkError) || !currentUser) throw reason;
-        await queueRecordMutation("PATCH", path, body);
+        await queueRecordMutation("PATCH", path, body, null, idempotencyKey);
         setRecords((visibleRecords) => visibleRecords.map((record) => record.sys_id === recordId
           ? {
               ...record,
@@ -1190,16 +1278,59 @@ function App() {
     }
   }
 
+  async function deleteRecord(tableName: string, recordId: string): Promise<boolean> {
+    if (!token) return false;
+    setError(null);
+    setNotice(null);
+    setIsBusy(true);
+    try {
+      const path = `/api/v1/tables/${encodeURIComponent(tableName)}/records/${encodeURIComponent(recordId)}`;
+      const idempotencyKey = crypto.randomUUID();
+      try {
+        await apiRequest(apiUrl, "DELETE", path, token, undefined, undefined, undefined, undefined, undefined, idempotencyKey);
+      } catch (reason) {
+        if (isTauri() || !(reason instanceof ApiNetworkError) || !currentUser) throw reason;
+        await queueRecordMutation("DELETE", path, "", null, idempotencyKey);
+        setRecords((visibleRecords) => visibleRecords.filter((record) => record.sys_id !== recordId));
+        setNotice("Record removed on this browser and queued to sync when the API is reachable.");
+        return true;
+      }
+      await selectTable(
+        tableName,
+        token,
+        tables,
+        recordPageOffsets[recordPage] ?? 0,
+        false,
+      );
+      setNotice("Record deleted.");
+      return true;
+    } catch (reason) {
+      setError(messageFrom(reason));
+      return false;
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
+  async function restorePendingWriteCount(endpoint: string): Promise<void> {
+    try {
+      setPendingWriteCount(await countPendingMutationsForEndpoint(endpoint));
+    } catch (reason) {
+      setError(`Could not restore saved offline writes: ${messageFrom(reason)}`);
+    }
+  }
+
   async function queueRecordMutation(
     method: PendingMutation["method"],
     path: string,
     body: string,
     localRecord: RecordView | null = null,
+    idempotencyKey = crypto.randomUUID(),
   ) {
     if (!currentUser) throw new Error("Sign in before saving an offline change.");
     const pending = await listPendingMutations(apiUrl, currentUser.sys_id);
     await addPendingMutation({
-      id: crypto.randomUUID(),
+      id: idempotencyKey,
       endpoint: apiUrl,
       userId: currentUser.sys_id,
       method,
@@ -1209,6 +1340,9 @@ function App() {
       createdAt: Date.now(),
       localRecord,
       lastError: null,
+      attemptCount: 0,
+      lastAttemptAt: null,
+      nextAttemptAt: null,
     });
     setPendingWriteCount(pending.length + 1);
   }
@@ -1217,6 +1351,7 @@ function App() {
     authToken = token,
     userId = currentUser?.sys_id,
     tableToRefresh = selectedTable,
+    force = false,
   ) {
     if (isTauri() || !authToken || !userId || replayingWrites.current) return;
     replayingWrites.current = true;
@@ -1226,6 +1361,9 @@ function App() {
       setPendingWriteCount(pending.length);
       let synced = 0;
       for (const mutation of pending) {
+        if (!force && mutation.nextAttemptAt && mutation.nextAttemptAt > Date.now()) {
+          continue;
+        }
         try {
           await apiRequest(
             apiUrl,
@@ -1234,6 +1372,10 @@ function App() {
             authToken,
             mutation.body,
             mutation.contentType,
+            undefined,
+            undefined,
+            undefined,
+            mutation.id,
           );
           await removePendingMutation(mutation.id);
           synced += 1;
@@ -1466,7 +1608,7 @@ function App() {
               <span aria-hidden="true">{theme === "dark" ? "☀" : "☾"}</span>
               {theme === "dark" ? "Light theme" : "Dark theme"}
             </button>
-            <div className="topbar-tag"><span className="topbar-tag-dot" />DEVELOPMENT</div>
+            <div className="topbar-tag"><span className="topbar-tag-dot" />{apiUrl === DEMO_API_URL ? "LOCAL DEMO" : "DEVELOPMENT"}</div>
             {token && <button className="text-button" onClick={() => void signOut()}>Sign out</button>}
           </div>
         </header>
@@ -1493,7 +1635,7 @@ function App() {
           {pendingWriteCount > 0 && (
             <div className="offline-queue-banner" role="status">
               <span>{pendingWriteCount} offline {pendingWriteCount === 1 ? "write is" : "writes are"} waiting to sync.</span>
-              <button type="button" onClick={() => void replayPendingWrites()} disabled={isSyncingWrites}>
+              <button type="button" onClick={() => void replayPendingWrites(token, currentUser?.sys_id, selectedTable, true)} disabled={isSyncingWrites}>
                 {isSyncingWrites ? "Syncing..." : "Sync now"}
               </button>
             </div>
@@ -1509,6 +1651,8 @@ function App() {
               isChecking={isChecking}
               checkConnection={checkConnection}
               loggedIn={Boolean(token)}
+              isDemoMode={apiUrl === DEMO_API_URL}
+              startDemo={() => void startDemo()}
               username={username}
               setUsername={setUsername}
               password={password}
@@ -1524,11 +1668,17 @@ function App() {
               bootstrapPasswordConfirm={bootstrapPasswordConfirm}
               setBootstrapPasswordConfirm={setBootstrapPasswordConfirm}
               createInitialAdmin={createInitialAdmin}
+              accessibleTableCount={tables.filter((table) => table.can_read).length}
+              selectedTableLabel={tables.find((table) => table.name === selectedTable)?.plural_label ?? ""}
+              visibleRecordCount={records.length}
+              pendingWriteCount={pendingWriteCount}
             />
           )}
           {page === "data" && (
             <DataWorkspace
               loggedIn={Boolean(token)}
+              isDemoMode={apiUrl === DEMO_API_URL}
+              startDemo={() => void startDemo()}
               apiUrl={apiUrl}
               username={username}
               setUsername={setUsername}
@@ -1568,6 +1718,7 @@ function App() {
               importCsv={importCsv}
               addSampleData={addSampleData}
               saveRecordChanges={saveRecordChanges}
+              deleteRecord={deleteRecord}
               sortState={recordSort}
               sortRecords={sortRecords}
               clearRecordSort={clearRecordSort}
@@ -1636,6 +1787,8 @@ function NavButton({
 
 function Overview(props: {
   apiUrl: string;
+  isDemoMode: boolean;
+  startDemo: () => void;
   setApiUrl: (value: string) => void;
   selectEndpointMode: (useEmbeddedApi: boolean) => void;
   hasEmbeddedApi: boolean;
@@ -1659,6 +1812,10 @@ function Overview(props: {
   login: (event: FormEvent<HTMLFormElement>) => void;
   createInitialAdmin: (event: FormEvent<HTMLFormElement>) => void;
   isBusy: boolean;
+  accessibleTableCount: number;
+  selectedTableLabel: string;
+  visibleRecordCount: number;
+  pendingWriteCount: number;
 }) {
   return (
     <>
@@ -1668,20 +1825,46 @@ function Overview(props: {
           <h1>Global EOD Incident System</h1>
           <p>Work with the embedded SQLite database or connect to a hosted Global EOD API.</p>
         </div>
-        <div className="build-tag"><img className="build-tag-icon" src={explodexLogo} alt="Explodex" />Desktop client <span className="build-version">v0.1.0</span></div>
+        <div className="build-tag"><img className="build-tag-icon" src={explodexLogo} alt="Explodex" />{props.isDemoMode ? "Browser demo" : props.isLocalEmbedded ? "Desktop client" : "Browser client"} <span className="build-version">v0.1.0</span></div>
       </section>
       <section className={`connection-banner ${props.connectionState}`}>
         <div className="banner-status-icon" aria-hidden="true">{props.connectionState === "connected" ? "✓" : props.connectionState === "checking" ? "…" : "·"}</div>
         <div className="banner-copy">
           <strong>{props.connectionState === "connected" ? "Platform connected" : props.connectionState === "checking" ? "Checking your platform" : props.connectionState === "offline" ? "Platform not reachable" : "Your workspace is not connected yet"}</strong>
-          <span>{props.health?.database === "ok" ? props.isLocalEmbedded ? "The embedded SQLite database and local API are ready." : "The API and database are responding." : "Check the local API before signing in."}</span>
+          <span>{props.isDemoMode
+            ? "This interactive demo uses a browser-local database; it is not connected to a live API."
+            : props.health?.database === "ok"
+              ? props.isLocalEmbedded ? "The embedded SQLite database and local API are ready." : "The API and database are responding."
+              : "Check the local API before signing in."}</span>
         </div>
         <span className={`status-pill ${props.connectionState}`}><span />{props.connectionState === "connected" ? "HEALTHY" : props.connectionState === "checking" ? "CHECKING" : props.connectionState === "offline" ? "OFFLINE" : "NOT CHECKED"}</span>
       </section>
+      {props.loggedIn && (
+        <section className="workspace-summary" aria-label="Workspace summary">
+          <div className="workspace-stat">
+            <span>Accessible tables</span>
+            <strong>{props.accessibleTableCount}</strong>
+          </div>
+          <div className="workspace-stat">
+            <span>{props.selectedTableLabel || "Selected table"} records</span>
+            <strong>{props.visibleRecordCount}</strong>
+          </div>
+          <div className="workspace-stat">
+            <span>Pending writes</span>
+            <strong>{props.pendingWriteCount}</strong>
+          </div>
+        </section>
+      )}
       <div className="dashboard-grid">
         <section className="panel connection-panel">
           <PanelHeading icon="↗" kicker="CONNECTION" title="Backend status" />
-          <p className="panel-description">Use the on-device database or connect to a hosted API that implements the Global EOD versioned REST contract. All requests use the API's normal authentication and ACL checks.</p>
+          <p className="panel-description">Connect to a hosted Global EOD API, or explore the app without a server using a private browser-local demo database.</p>
+          <div className="demo-launch">
+            <button type="button" className="primary-button" onClick={props.startDemo} disabled={props.isBusy}>
+              {props.isDemoMode && props.loggedIn ? "Restart demo session" : "Start admin demo"}
+            </button>
+            <p>Runs on this device with IndexedDB. Demo changes persist in this browser and never reach a live API.</p>
+          </div>
           <div className="connection-modes" role="group" aria-label="API connection mode">
             {props.hasEmbeddedApi && (
               <button
@@ -1704,17 +1887,17 @@ function Overview(props: {
               Custom API
             </button>
           </div>
-          <form className="connection-form" onSubmit={props.checkConnection}>
+          {!props.isDemoMode && <form className="connection-form" onSubmit={props.checkConnection}>
             <label htmlFor="api-url">{props.isLocalEmbedded ? "Embedded local API" : "Custom API base URL"}</label>
             <div className="input-row">
               <input id="api-url" type="url" value={props.apiUrl} onChange={(event) => props.setApiUrl(event.currentTarget.value)} readOnly={props.isLocalEmbedded} disabled={props.isBusy || props.isChecking} placeholder="https://itsm.example.com" spellCheck={false} autoComplete="url" />
               <button type="submit" disabled={props.isChecking || props.isBusy || !props.apiUrl.trim()}>{props.isChecking ? "Checking..." : "Check connection"}</button>
             </div>
             <div className="input-hint">{props.isLocalEmbedded ? "The app manages this local service and SQLite database automatically." : <>The API must implement the versioned Global EOD REST API and expose <code>/health</code>. Sign in with an account on that service.</>}</div>
-          </form>
+          </form>}
           <div className="service-list">
-            <ServiceRow name="Global EOD API" symbol="API" state={props.health?.status ?? "idle"} label={props.health?.status === "ok" ? "Operational" : props.health?.status === "degraded" ? "Degraded" : props.isChecking ? "Checking" : "Not checked"} />
-            <ServiceRow name={props.isLocalEmbedded ? "Embedded SQLite database" : "Database"} symbol="DB" state={props.health?.database ?? "idle"} label={props.health?.database === "ok" ? "Ready" : props.health?.database === "unavailable" ? "Unavailable" : props.isChecking ? "Checking" : "Not checked"} />
+            <ServiceRow name={props.isDemoMode ? "Simulated demo API" : "Global EOD API"} symbol="API" state={props.health?.status ?? "idle"} label={props.health?.status === "ok" ? "Operational" : props.health?.status === "degraded" ? "Degraded" : props.isChecking ? "Checking" : "Not checked"} />
+            <ServiceRow name={props.isDemoMode ? "Browser IndexedDB" : props.isLocalEmbedded ? "Embedded SQLite database" : "Database"} symbol="DB" state={props.health?.database ?? "idle"} label={props.health?.database === "ok" ? "Ready" : props.health?.database === "unavailable" ? "Unavailable" : props.isChecking ? "Checking" : "Not checked"} />
           </div>
           {!props.loggedIn && (
             <AuthPanel
@@ -1796,6 +1979,8 @@ function AuthPanel(props: {
 
 function DataWorkspace(props: {
   loggedIn: boolean;
+  isDemoMode: boolean;
+  startDemo: () => void;
   apiUrl: string;
   isLocalEmbedded: boolean;
   setupRequired: boolean | null;
@@ -1836,6 +2021,7 @@ function DataWorkspace(props: {
     recordId: string,
     patch: Record<string, unknown>,
   ) => Promise<boolean>;
+  deleteRecord: (tableName: string, recordId: string) => Promise<boolean>;
   sortState: RecordSort;
   sortRecords: (field: string) => void;
   clearRecordSort: () => void;
@@ -2056,7 +2242,7 @@ function DataWorkspace(props: {
   const visibleRecords = props.records.slice(firstRecordIndex, lastRecordIndex);
   const topSpacerHeight = firstRecordIndex * RECORD_ROW_HEIGHT;
   const bottomSpacerHeight = (props.records.length - lastRecordIndex) * RECORD_ROW_HEIGHT;
-  const tableColumnCount = visibleFields.length + 2 + (hasInlineEdit ? 1 : 0);
+  const tableColumnCount = visibleFields.length + 2 + (hasInlineEdit || props.schema?.can_delete ? 1 : 0);
   const availableFields = readableFields.filter((field) => !draftColumnNames.includes(field.name));
 
   return (
@@ -2084,6 +2270,12 @@ function DataWorkspace(props: {
             createInitialAdmin={props.createInitialAdmin}
             isBusy={props.isBusy}
           />
+          <div className="demo-launch">
+            <button type="button" className="primary-button" onClick={props.startDemo} disabled={props.isBusy}>
+              {props.isDemoMode ? "Continue as demo administrator" : "Start admin demo"}
+            </button>
+            <p>Explore sample tables and records in a browser-local database. Nothing is sent to a server.</p>
+          </div>
         </section>
       ) : !props.tables.length ? (
         <div className="panel empty-state">No tables are available to your account. Ask an administrator to review table ACLs.</div>
@@ -2122,7 +2314,7 @@ function DataWorkspace(props: {
                     <col style={{ width: "220px" }} />
                     {visibleFields.map((field) => <col key={field.name} style={{ width: "190px" }} />)}
                     <col style={{ width: "185px" }} />
-                    {hasInlineEdit && <col style={{ width: "150px" }} />}
+                    {(hasInlineEdit || props.schema?.can_delete) && <col style={{ width: "150px" }} />}
                   </colgroup>
                   <thead><tr><th>Record</th>{visibleFields.map((field) => {
                   const isSorted = props.sortState?.field === field.name;
@@ -2136,7 +2328,7 @@ function DataWorkspace(props: {
                       </button>
                     </th>
                   );
-                })}<th>Updated</th>{hasInlineEdit && <th>Actions</th>}</tr></thead>
+                })}<th>Updated</th>{(hasInlineEdit || props.schema?.can_delete) && <th>Actions</th>}</tr></thead>
                   <tbody>
                     {topSpacerHeight > 0 && (
                       <tr className="virtual-spacer-row" aria-hidden="true" style={{ height: topSpacerHeight }}>
@@ -2169,7 +2361,7 @@ function DataWorkspace(props: {
                           </td>
                         ))}
                         <td>{new Date(record.sys_updated_on).toLocaleString()}</td>
-                        {hasInlineEdit && (
+                        {(hasInlineEdit || props.schema?.can_delete) && (
                           <td className="inline-actions">
                             {isEditing ? (
                               <>
@@ -2178,7 +2370,23 @@ function DataWorkspace(props: {
                                 {editError && <span className="inline-edit-error" role="alert">{editError}</span>}
                               </>
                             ) : (
-                              <button className="inline-action" type="button" onClick={() => beginInlineEdit(record)} disabled={props.isBusy || props.isLoadingTable || record.is_local_only}>Edit</button>
+                              <>
+                                {hasInlineEdit && <button className="inline-action" type="button" onClick={() => beginInlineEdit(record)} disabled={props.isBusy || props.isLoadingTable || record.is_local_only}>Edit</button>}
+                                {props.schema?.can_delete && !record.is_local_only && (
+                                  <button
+                                    className="inline-action"
+                                    type="button"
+                                    onClick={() => {
+                                      if (window.confirm("Delete this record? It will remain pending until the API is reachable.")) {
+                                        void props.deleteRecord(props.schema!.name, record.sys_id);
+                                      }
+                                    }}
+                                    disabled={props.isBusy || props.isLoadingTable}
+                                  >
+                                    Delete
+                                  </button>
+                                )}
+                              </>
                             )}
                           </td>
                         )}

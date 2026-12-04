@@ -18,7 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22.23.5"
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - name: Install NSIS
@@ -29,6 +29,14 @@ jobs:
       - name: Build installer
         working-directory: desktop
         run: npm run tauri:build
+      - name: Verify Windows installer artifact
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem src-tauri\target\release\bundle\nsis\*-setup.exe
+          if ($installer.Count -ne 1 -or $installer[0].Length -le 0) {
+            throw "Expected exactly one non-empty NSIS installer."
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: global-eod-windows
@@ -43,7 +51,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22.23.5"
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - name: Install Tauri Linux dependencies
@@ -59,6 +67,13 @@ jobs:
       - name: Build Linux packages
         working-directory: desktop
         run: npm run tauri:build:linux
+      - name: Verify Linux package artifacts
+        working-directory: desktop
+        run: |
+          deb_count=$(find src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -size +0c | wc -l)
+          appimage_count=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' -size +0c | wc -l)
+          test "$deb_count" -eq 1
+          test "$appimage_count" -eq 1
       - uses: actions/upload-artifact@v4
         with:
           name: global-eod-linux
@@ -75,7 +90,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22.23.5"
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - name: Install frontend dependencies
@@ -84,6 +99,11 @@ jobs:
       - name: Build disk image
         working-directory: desktop
         run: npm run tauri:build:macos
+      - name: Verify macOS disk image artifact
+        working-directory: desktop
+        run: |
+          dmg_count=$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -type f -name '*.dmg' -size +0c | wc -l)
+          test "$dmg_count" -eq 1
       - uses: actions/upload-artifact@v4
         with:
           name: global-eod-macos
@@ -105,7 +125,7 @@ jobs:
           targets: aarch64-linux-android
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22.23.5"
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - name: Install Android SDK and NDK
@@ -122,6 +142,11 @@ jobs:
       - name: Build installable debug APK
         working-directory: desktop
         run: npm run tauri:build:android:test-apk
+      - name: Verify Android APK artifact
+        working-directory: desktop
+        run: |
+          apk_count=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -size +0c | wc -l)
+          test "$apk_count" -ge 1
       - uses: actions/upload-artifact@v4
         with:
           name: global-eod-android-debug-apk

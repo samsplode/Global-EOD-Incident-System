@@ -1,6 +1,6 @@
 # Development Progress and AI Handoff
 
-Last updated: 2026-12-02
+Last updated: 2026-12-04
 
 This file is a living, copyable handoff for future development sessions. Update
 the status and "Next work" sections when requirements or implementation change.
@@ -37,11 +37,31 @@ and other records only through validated, authorized application actions.
 - Explodex SVG logo.
 - MCP stdio tools/resources/prompts use the platform's authenticated API route
   and configured user's ACLs. The current helper uses a local SQLite database.
+- The desktop Overview dashboard includes workspace summary metrics for
+  accessible tables, visible records in the selected table, and pending writes.
+- MCP exposes `pull_sync_events` for authenticated, domain-isolated, ACL-filtered
+  sync change-log reads with bounded cursor, limit, and table parameters.
+- MCP exposes `query_records_typed` for metadata-validated, ACL-filtered
+  structured filters using eq, ne, contains, gt, gte, lt, lte, and in.
+- REST and browser-demo updates enforce bounded lifecycle transitions for
+  task, incident, problem, and change_request records. Closed records remain
+  terminal; resolved records may return to in-progress or close.
+- Added a lifecycle transition test in the Rust record suite and a Chromium
+  browser-demo test covering illegal task state transitions.
 - Record create/update/delete operations and CSV imports append a version-1
   sync event in the same SQLite transaction as the record mutation and audit.
   Events carry a local database identity, domain/table/record IDs, revisions,
   actor, and a full snapshot or delete tombstone. This is internal groundwork,
   not an exposed sync endpoint or offline client.
+- Browser-static deployments cache table/schema/record responses in IndexedDB
+  and retain a browser-local create/update/delete mutation queue. Deletes are
+  removed from the visible snapshot immediately and replay through the normal
+  authenticated REST endpoint after reconnect/sign-in. Replay uses stable
+  idempotency keys and server acknowledgments for create/update/delete writes.
+  Queued mutations survive browser restart and retry with bounded exponential
+  backoff across Chromium, Firefox, and WebKit coverage.
+- The Tauri desktop API bridge forwards stable `Idempotency-Key` headers for
+  create/update/delete replay, matching browser and standalone HTTP behavior.
 - Desktop Overview can switch from the embedded service to one custom API
   origin implementing `/health` and the Global EOD `/api/v1` contract. The
   origin is stored in local settings; tokens are in memory. Changing origins
@@ -51,6 +71,8 @@ and other records only through validated, authorized application actions.
   `.AppImage`, macOS `.dmg`, and Android arm64 debug APKs. Tagged builds create
   draft GitHub releases. A Windows installer was built locally during this
   work.
+- Native CI jobs verify exactly one non-empty Windows installer, Linux DEB and
+  AppImage, macOS DMG, and at least one non-empty Android APK before upload.
 
 ## Current boundaries and unverified items
 
@@ -60,9 +82,10 @@ and other records only through validated, authorized application actions.
 - Custom API mode is a single origin for the desktop UI. It requires the
   existing Global EOD API contract; it does not connect directly to arbitrary
   databases or automatically redirect the MCP helper to the remote service.
-- The browser UI remains React/Vite. The production assets are static, but
-  static hosting, low frontend runtime size, offline browser storage, and
-  disconnected record editing are not implemented.
+- The browser UI remains React/Vite. Static hosting and IndexedDB-backed
+  snapshots plus create/update/delete write queues are implemented, including
+  restart recovery coverage for Chromium, Firefox, and WebKit. CSV imports and
+  administrator writes are not offline-queued.
 - The record event log contains unredacted snapshots and must remain internal
   until a sync API applies domain/table/field ACLs. It has no client
   acknowledgments, device enrollment, schema-change events, merge policy, or
@@ -119,7 +142,8 @@ classification quality on project-specific examples before enabling writes.
   27.2.12479018, and Rust target `aarch64-linux-android`; from `desktop\`, run
   `npm ci`, `npm run tauri -- android init --ci` once, then
   `npm run tauri:build:android:test-apk`.
-- Frontend check: `npm.cmd run build` in `desktop\`.
+- Frontend check: Node 22.23.5 and npm 10.9.9, then `npm.cmd run build` in
+  `desktop\`.
 - Backend checks: `cargo fmt --check` and `cargo test` at repository root.
 
 The Windows workstation used for the last implementation does not prove that
@@ -147,14 +171,75 @@ of truth for those platform builds.
   mode. Selecting This device also survived a reload independently of the
   saved custom origin. No live hosted endpoint was contacted.
 
+## Verification completed 2026-12-03
+
+- Standardized frontend tooling on Node 22.23.5 and npm 10.9.9. Added
+  `packageManager` and `engines` metadata, a repository `.nvmrc`, exact CI Node
+  versions, and a lockfileVersion 3 npm lockfile.
+- Upgraded TypeScript from 6.0.3 to 7.0.2. No TypeScript API consumers were
+  found, so plain `typescript@7` is the package layout.
+- Added browser DELETE mutation support to the IndexedDB pending-write queue,
+  including immediate removal of the deleted record from the visible offline
+  snapshot and replay through the existing authenticated REST path.
+- Added attempt count and last-attempt timestamp metadata to failed queued
+  mutations. Failed writes remain persisted and retry after sign-in, online
+  events, or the manual retry button.
+- Added a shared bounded exponential backoff policy (30 seconds to 8 minutes)
+  for create, update, and delete replay. Sign-in and manual retry bypass the
+  backoff; automatic online retries honor the next-attempt timestamp. Mutation
+  IDs and payloads remain unchanged across retries.
+- Added authenticated update and delete idempotency acknowledgments using the
+  browser mutation ID as `Idempotency-Key`. Replays return the stored update
+  result or delete acknowledgement; conflicting payloads are rejected.
+- Restored pending-write counts from IndexedDB after browser startup and API
+  origin selection, so queued writes remain visible before sign-in/replay.
+- Added a Playwright restart-recovery test for Chromium, Firefox, and WebKit.
+  The test adds a pending mutation, reloads the app, verifies the persisted
+  payload, removes it, reloads again, and verifies it remains removed.
+- Chromium recovery test passes locally; GitHub Actions runs the same test in
+  Chromium, Firefox, and WebKit projects.
+- Browser record creates send a stable `Idempotency-Key`. The API persists
+  keyed create replay state transactionally in SQLite and returns the original
+  record for the same key and payload; reusing a key with a different payload
+  returns HTTP 409. Create replay remains scoped by domain, account, and table.
+- Added authenticated `GET /api/v1/sync/pull` with sequence cursor and limit
+  parameters plus an optional table filter. Pull responses are domain-isolated
+  and filter table/field ACLs before returning event snapshots.
+- `npm ci && npm run build` passes on Node 22.23.5; TypeScript 7.0.2 typechecks
+  and the Vite production build completes.
+- `cargo fmt --check` and `cargo test` pass with 20 tests. The sync suite
+  includes cursor-window and ACL-filtered pull coverage for create events.
+- Mutation replay tests verify identical update keys preserve the original
+  revision and delete keys remain acknowledged after the record is removed.
+- `cargo fmt --check` and `cargo test` pass after create-idempotency migration
+  and replay support. The focused idempotency test verifies the same key/payload
+  returns the same record and a conflicting payload returns HTTP 409.
+
+## Verification completed 2026-12-04
+
+- Added Chromium coverage for the Overview workspace summary; the browser demo
+  test verifies the summary region and accessible-table/pending-write labels
+  after an administrator demo session starts.
+- Added native release workflow artifact integrity checks for the Windows
+  installer, Linux DEB/AppImage, macOS DMG, and Android APK outputs. Workflow
+  YAML parses successfully; actual runner verification still requires the
+  repository workflow to be run on GitHub Actions.
+- Added native Tauri forwarding for `Idempotency-Key` on API create/update/delete
+  requests, including the same 1-128-character validation used by the backend.
+- Pending browser writes retain and reuse stable mutation IDs across replay;
+  Tauri replay now sends those IDs to the server instead of dropping the header.
+- Added the MCP `pull_sync_events` tool with cursor, limit, and optional table
+  arguments; it calls the existing authenticated sync-pull API and preserves
+  domain and ACL filtering.
+
 ## Next work
 
-1. Specify and test sync enrollment and an authenticated pull/push contract.
-   Include idempotency, cursor acknowledgments, domain/field ACL filtering,
-   replay handling, and safe identity assignment to copied/offline databases.
-2. Add browser-local persistence and an offline write queue, then implement
-   explicit conflict states and schema/table change synchronization. Do not
-   silently adopt last-write-wins as a universal conflict policy.
+1. Extend sync from read-only pull into an authenticated device-enrolled push
+   contract. Include acknowledgments, replay handling, per-device identity,
+   schema-change events, and safe enrollment of copied databases.
+2. Add browser-local explicit conflict states and schema/table change
+   synchronization. Do not silently adopt last-write-wins as a universal
+   conflict policy.
 3. Reduce browser delivery dependencies only where it improves long-term
    maintenance: assess a standards-based client versus retaining React/Vite
    using bundle size, accessibility, offline behavior, and dependency surface.

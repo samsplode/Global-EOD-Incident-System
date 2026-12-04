@@ -164,6 +164,42 @@ impl McpServer {
                 )
                 .await
             }
+            "query_records_typed" => {
+                let table = table_argument(&arguments)?;
+                let limit = integer_argument(&arguments, "limit", 100, 1, 100)?;
+                let offset = integer_argument(&arguments, "offset", 0, 0, 100_000)?;
+                let filters = arguments
+                    .get("filters")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let query = json!({
+                    "filters": filters,
+                    "limit": limit,
+                    "offset": offset
+                });
+                self.request_json(
+                    Method::POST,
+                    &format!(
+                        "/api/v1/tables/{}/records/query",
+                        encode_path_segment(table)
+                    ),
+                    None,
+                    Some(query),
+                )
+                .await
+            }
+            "pull_sync_events" => {
+                let cursor = integer_argument(&arguments, "cursor", 0, 0, i64::MAX)?;
+                let limit = integer_argument(&arguments, "limit", 100, 1, 500)?;
+                let mut query = format!("cursor={cursor}&limit={limit}");
+                if let Some(table) = arguments.get("table").and_then(Value::as_str) {
+                    let table = validate_table(table)?;
+                    query.push_str("&table=");
+                    query.push_str(&encode_query_component(table));
+                }
+                self.request_json(Method::GET, "/api/v1/sync/pull", Some(&query), None)
+                    .await
+            }
             "create_table" => {
                 let definition = arguments
                     .as_object()
@@ -497,6 +533,38 @@ fn tool_definitions() -> Value {
                 "sort_by": { "type": "string" },
                 "sort_direction": { "type": "string", "enum": ["asc", "desc"] }
             }), vec!["table"])
+        },
+        {
+            "name": "query_records_typed",
+            "description": "Query ACL-visible records with metadata-typed filters and assumptions. Supports eq, ne, contains, gt, gte, lt, lte, and in.",
+            "inputSchema": object(json!({
+                "table": { "type": "string" },
+                "filters": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "field": { "type": "string" },
+                            "operator": { "type": "string", "enum": ["eq", "ne", "contains", "gt", "gte", "lt", "lte", "in"] },
+                            "value": {}
+                        },
+                        "required": ["field", "operator", "value"],
+                        "additionalProperties": false
+                    }
+                },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 100 },
+                "offset": { "type": "integer", "minimum": 0, "maximum": 100000, "default": 0 }
+            }), vec!["table"])
+        },
+        {
+            "name": "pull_sync_events",
+            "description": "Pull domain-isolated, ACL-filtered record change events from the sync cursor.",
+            "inputSchema": object(json!({
+                "cursor": { "type": "integer", "minimum": 0, "default": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                "table": { "type": "string", "description": "Optional logical table name." }
+            }), vec![])
         },
         {
             "name": "get_record",
@@ -838,7 +906,10 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(listed_tools["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(
+            listed_tools["result"]["tools"].as_array().unwrap().len(),
+            10
+        );
         let created_table = server
             .call_tool(&json!({
                 "name": "create_table",
@@ -877,6 +948,37 @@ mod tests {
         let created_record: Value =
             serde_json::from_str(created["content"][0]["text"].as_str().unwrap()).unwrap();
         let record_id = created_record["sys_id"].as_str().unwrap();
+        let typed_query = server
+            .call_tool(&json!({
+                "name": "query_records_typed",
+                "arguments": {
+                    "table": "cmdb_ci",
+                    "filters": [{
+                        "field": "name",
+                        "operator": "contains",
+                        "value": "mcp-test"
+                    }],
+                    "limit": 100,
+                    "offset": 0
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(typed_query["isError"], false);
+        let typed_query_data: Value =
+            serde_json::from_str(typed_query["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(typed_query_data["matched_count"], 1);
+        let pulled = server
+            .call_tool(&json!({
+                "name": "pull_sync_events",
+                "arguments": { "cursor": 0, "limit": 100, "table": "cmdb_ci" }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(pulled["isError"], false);
+        let pulled_events: Value =
+            serde_json::from_str(pulled["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(!pulled_events["events"].as_array().unwrap().is_empty());
         let fetched = server
             .call_tool(&json!({
                 "name": "get_record",
